@@ -445,10 +445,13 @@ fn csv_json_and_jsonl_agree() {
     assert_eq!(json, jsonl);
     assert_eq!(jsonl.len(), MACOS_PLANTED.len());
     for row in &jsonl {
-        let keys: Vec<&str> = row.as_object().unwrap().keys().map(String::as_str).collect();
+        // serde_json sorts the keys it parses, unless another crate in the build (YARA-X, under
+        // the `yara` feature) turns on its `preserve_order`: compare the set, not the order.
+        let mut keys: Vec<&str> = row.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort();
         let mut sorted = COLUMNS.to_vec();
         sorted.sort();
-        assert_eq!(keys, sorted, "serde_json sorts the keys it parses");
+        assert_eq!(keys, sorted, "every column is there, and nothing else");
         assert!(serde_json::from_str::<Value>(field(row, "evidence")).is_ok(), "evidence is compact JSON");
     }
     let csv = parse_csv(&run("csv"));
