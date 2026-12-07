@@ -26,6 +26,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 const MAX_PER_CHECK: u32 = 500;
 /// How many distinct clients are tracked for one log before new ones are no longer added.
 const MAX_CLIENTS: usize = 200_000;
+/// Distinct request paths counted for one client: enough for "most requested", and bounded.
+const MAX_CLIENT_PATHS: usize = 16;
+/// Records kept as examples in the one finding an indicator gets on a host.
+const IOC_EXAMPLES: usize = 5;
 
 /// Owner and mode of a file or directory on the host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -170,8 +174,60 @@ fn execution(record: &Value) -> Option<Execution> {
     }
 }
 
+/// Every match of one indicator on one host: counted, with a few records kept as examples.
+#[derive(Default)]
+struct IocHits {
+    note: String,
+    total: u64,
+    inside: u64,
+    outside: u64,
+    untimed: u64,
+    first: String,
+    last: String,
+    first_inside: String,
+    last_inside: String,
+    artifacts: BTreeMap<String, u64>,
+    /// Up to [`IOC_EXAMPLES`] records, those inside the period first.
+    examples: Vec<(bool, Finding)>,
+}
+
+/// One program run from a hidden or temporary path on one host: the earliest run, and how many.
+struct Repeated {
+    finding: Finding,
+    runs: u64,
+    first: String,
+    last: String,
+}
+
+/// Hidden directories that development tools install themselves in and run from.
+const TOOL_DIRECTORIES: [&str; 12] = [
+    "/.vscode-server/",
+    "/.vscode-server-insiders/",
+    "/.cursor-server/",
+    "/.windsurf-server/",
+    "/.vscode/",
+    "/.nvm/",
+    "/.cargo/bin/",
+    "/.rustup/",
+    "/.pyenv/",
+    "/.sdkman/",
+    "/.local/bin/",
+    "/.dotnet/",
+];
+
+/// Where a request lies against the period, and so whether a per-client count takes it.
+#[derive(Clone, Copy, PartialEq)]
+enum Placed {
+    Inside,
+    Outside,
+}
+
 #[derive(Default)]
 struct Client {
+    /// Requests outside the requested period: counted here and in nothing else.
+    outside: u64,
+    outside_first: String,
+    outside_last: String,
     total: u64,
     server_errors: u64,
     no_server: u64,
@@ -191,8 +247,78 @@ struct WebLog {
     connection_errors: u64,
     first: String,
     last: String,
+    /// The same counts for the requests inside the period (all of them without a period).
+    inside_total: u64,
+    inside_no_server: u64,
+    inside_first: String,
+    inside_last: String,
     clients: HashMap<String, Client>,
     clients_dropped: bool,
+}
+
+fn stamp(first: &mut String, last: &mut String, time: &str) {
+    if !time.is_empty() {
+        if first.is_empty() || time < first.as_str() {
+            *first = time.to_string();
+        }
+        if time > last.as_str() {
+            *last = time.to_string();
+        }
+    }
+}
+
+/// A file that holds a private key or password hashes, going by its path alone.
+fn secret_path(path: &str) -> Option<&'static str> {
+    // Documentation and samples, and the DNSSEC trust anchors, which are public keys.
+    const NOT_SECRETS: [&str; 16] = [
+        "/unbound/",
+        "/trusted-key.key",
+        "/bind.keys",
+        "/dnssec",
+        "/usr/share/",
+        "/usr/lib",
+        "/usr/src/",
+        "/proc/",
+        "/sys/",
+        "/doc/",
+        "/docs/",
+        "/test",
+        "/example",
+        "/sample",
+        "/node_modules/",
+        "/site-packages/",
+    ];
+    let name = path.rsplit('/').next().unwrap_or(path);
+    match path {
+        "/etc/shadow" | "/etc/gshadow" | "/etc/security/opasswd" | "/etc/master.passwd" => {
+            return Some("password hashes")
+        }
+        _ => {}
+    }
+    if NOT_SECRETS.iter().any(|part| path.contains(part)) {
+        return None;
+    }
+    if matches!(name, "id_rsa" | "id_dsa" | "id_ecdsa" | "id_ed25519" | "id_ecdsa_sk" | "id_ed25519_sk") {
+        return Some("an SSH private key");
+    }
+    if name.starts_with("ssh_host_") && name.ends_with("_key") {
+        return Some("an SSH host private key");
+    }
+    if name.ends_with(".keytab") {
+        return Some("a Kerberos keytab");
+    }
+    if name.ends_with(".jceks") || name.ends_with(".kdbx") {
+        return Some("a credential store");
+    }
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".key") && !lower.ends_with(".pub.key") && !lower.ends_with(".public.key") {
+        return Some("a private key, by its name");
+    }
+    if lower.ends_with(".pem") && (path.contains("/private/") || lower.contains("privkey") || lower.contains("private"))
+    {
+        return Some("a private key, by its name");
+    }
+    None
 }
 
 fn span(first: &str, last: &str) -> Option<f64> {
@@ -222,6 +348,11 @@ pub struct Detector<'a> {
     pub suppressed: BTreeMap<String, u64>,
     pub rule_matches: BTreeMap<String, u64>,
     pub ioc_matches: BTreeMap<String, u64>,
+    ioc_hits: BTreeMap<(String, String), IocHits>,
+    /// (host, check, program) of the commands that are reported once per program.
+    repeated: BTreeMap<(String, String, String), Repeated>,
+    /// Where every single indicator match is written, when that was asked for.
+    ioc_details: Option<Box<dyn std::io::Write + 'a>>,
     web: BTreeMap<(String, String), WebLog>,
     /// True when a rule other than the built-in ones reads file-listing records, so that
     /// every one of them has to be evaluated.
@@ -254,8 +385,30 @@ impl<'a> Detector<'a> {
             suppressed: BTreeMap::new(),
             rule_matches: BTreeMap::new(),
             ioc_matches: BTreeMap::new(),
+            ioc_hits: BTreeMap::new(),
+            repeated: BTreeMap::new(),
+            ioc_details: None,
             web: BTreeMap::new(),
             listing_rules,
+        }
+    }
+
+    /// Writes every indicator match to `out` as a finding of its own, beside the one
+    /// finding per indicator and host.
+    pub fn write_ioc_details(&mut self, out: Box<dyn std::io::Write + 'a>) {
+        self.ioc_details = Some(out);
+    }
+
+    /// Where a time lies against the period; a record without a readable time counts as inside.
+    fn placed(&self, time: &str) -> Placed {
+        if self.period.start.is_none() && self.period.end.is_none() {
+            return Placed::Inside;
+        }
+        match crate::timeline::parse_time(time) {
+            Ok(at) if self.period.start.is_some_and(|s| at < s) || self.period.end.is_some_and(|e| at >= e) => {
+                Placed::Outside
+            }
+            _ => Placed::Inside,
         }
     }
 
@@ -314,7 +467,9 @@ impl<'a> Detector<'a> {
             || memchr::memmem::find(line, b"\"suid\":true").is_some()
             || memchr::memmem::find(line, b"\"sgid\":true").is_some()
             || memchr::memmem::find(line, b"\"world_writable\":true").is_some()
-            || self.path_of_line(line).is_some_and(|path| self.wanted_paths.contains(path))
+            || self
+                .path_of_line(line)
+                .is_some_and(|path| self.wanted_paths.contains(path) || secret_path(path).is_some())
     }
 
     fn path_of_line<'l>(&self, line: &'l [u8]) -> Option<&'l str> {
@@ -433,6 +588,57 @@ impl<'a> Detector<'a> {
             finding.reasoning = crate::findings::redact(&hit.why).into_owned();
             finding.validation = hit.validate.to_string();
             self.bound_time(&mut finding);
+            // A program run from a hidden or temporary path is run again and again (a service,
+            // an editor's server): one finding per program, with how often, not one per run.
+            if matches!(hit.id, "command-runs-hidden-path" | "command-runs-from-temp") {
+                let program = executed_paths(command)
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| command.split_whitespace().next().unwrap_or("").to_string());
+                if hit.id == "command-runs-hidden-path" && TOOL_DIRECTORIES.iter().any(|dir| program.contains(dir)) {
+                    finding.severity = Level::Low;
+                    finding.reasoning.push_str(
+                        "; the path is the hidden directory a development tool installs itself in, which is where \
+                         such a tool runs from and also somewhere a program can be put to pass for one",
+                    );
+                }
+                let time = finding.time.clone().unwrap_or_default();
+                let key = (finding.host.clone(), finding.id.clone(), program);
+                match self.repeated.get_mut(&key) {
+                    Some(seen) => {
+                        seen.runs += 1;
+                        if !time.is_empty() && (seen.first.is_empty() || time < seen.first) {
+                            // The earliest run is the one the finding shows.
+                            seen.finding = finding;
+                        }
+                        stamp(&mut seen.first, &mut seen.last, &time);
+                    }
+                    None => {
+                        let (first, last) = (time.clone(), time);
+                        self.repeated.insert(key, Repeated { finding, runs: 1, first, last });
+                    }
+                }
+                continue;
+            }
+            self.push(out, finding);
+        }
+    }
+
+    /// The programs run from hidden and temporary paths, one finding each.
+    fn repeated_findings(&mut self, out: &mut Vec<Finding>) {
+        for ((_, _, program), seen) in std::mem::take(&mut self.repeated) {
+            let mut finding = seen.finding;
+            if seen.runs > 1 {
+                finding.reasoning.push_str(&format!("; {program} was run {} times in the records searched", seen.runs));
+                if !seen.first.is_empty() {
+                    finding.reasoning.push_str(&format!(", from {} to {}", seen.first, seen.last));
+                }
+                finding.time_note = if finding.time.is_some() {
+                    "the first of the runs".into()
+                } else {
+                    std::mem::take(&mut finding.time_note)
+                };
+            }
             self.push(out, finding);
         }
     }
@@ -607,40 +813,76 @@ impl<'a> Detector<'a> {
         self.push(out, finding);
     }
 
+    /// A private key or password-hash file the listing shows as readable by every account.
+    fn exposed_secret(&mut self, record: &Value, out: &mut Vec<Finding>) {
+        let path = text(record, "path");
+        let Some(what) = secret_path(path) else { return };
+        let Some(mode) = mode_of_listing(text(record, "mode")).filter(|_| text(record, "mode").starts_with('-')) else {
+            return;
+        };
+        if mode & 0o004 == 0 || record["size"].as_u64() == Some(0) {
+            return;
+        }
+        let hashes = what == "password hashes";
+        let mut finding = Finding::of_record(record, "execution-join");
+        finding.id = "secret-file-world-readable".into();
+        finding.severity = if hashes { Level::Critical } else { Level::High };
+        finding.confidence = if what.ends_with("by its name") { Confidence::Medium } else { Confidence::High };
+        finding.category = "credential-access".into();
+        finding.technique = "T1552.004".into();
+        finding.tactic = "Credential Access".into();
+        finding.title = "Secret file readable by every account".into();
+        finding.reasoning = format!(
+            "{path} is {what} with mode {:04o} (uid {}, gid {}, from the file listing): every account on the host can read it",
+            mode & 0o7777,
+            record["uid"],
+            record["gid"]
+        );
+        finding.validation =
+            "Confirm what the file holds; if it is a secret, treat it as exposed to every account that \
+                              was used on the host, and look for reads of it in shell histories and audit records"
+                .into();
+        finding.time = record["changed"].as_str().map(str::to_string);
+        finding.time_note = "the file's inode change time: when its mode or owner last changed".into();
+        self.push(out, finding);
+    }
+
     fn count_web(&mut self, record: &Value) {
         let artifact = text(record, "artifact");
         let Some(ip) = schema::field(record, "source.ip").and_then(|v| v.as_str().map(str::to_string)) else { return };
         let time = schema::field(record, "@timestamp").and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
         let status = schema::field(record, "http.response.status_code").and_then(|v| v.as_u64());
+        let placed = self.placed(&time);
         let log = self.web.entry((text(record, "host").to_string(), artifact.to_string())).or_default();
         let error = !text(record, "error").is_empty();
         let no_server = text(record, "server") == "<NOSRV>";
-        let stamp = |first: &mut String, last: &mut String| {
-            if !time.is_empty() {
-                if first.is_empty() || time < *first {
-                    first.clone_from(&time);
-                }
-                if time > *last {
-                    last.clone_from(&time);
-                }
-            }
-        };
         log.total += 1;
         log.no_server += u64::from(no_server);
         log.connection_errors += u64::from(error);
-        stamp(&mut log.first, &mut log.last);
+        stamp(&mut log.first, &mut log.last, &time);
         if let Some(status) = status {
             *log.statuses.entry(status).or_default() += 1;
+        }
+        if placed == Placed::Inside {
+            log.inside_total += 1;
+            log.inside_no_server += u64::from(no_server);
+            stamp(&mut log.inside_first, &mut log.inside_last, &time);
         }
         if !log.clients.contains_key(&ip) && log.clients.len() >= MAX_CLIENTS {
             log.clients_dropped = true;
             return;
         }
         let client = log.clients.entry(ip).or_default();
+        // What a finding says of a client is what the client did in the period asked about.
+        if placed == Placed::Outside {
+            client.outside += 1;
+            stamp(&mut client.outside_first, &mut client.outside_last, &time);
+            return;
+        }
         client.total += 1;
         client.no_server += u64::from(no_server);
         client.connection_errors += u64::from(error);
-        stamp(&mut client.first, &mut client.last);
+        stamp(&mut client.first, &mut client.last, &time);
         if let Some(status) = status {
             *client.statuses.entry(status).or_default() += 1;
             client.server_errors += u64::from((500..600).contains(&status));
@@ -650,9 +892,138 @@ impl<'a> Detector<'a> {
             *client.states.entry(state.to_string()).or_default() += 1;
         }
         if let Some(path) = schema::field(record, "url.path").and_then(|v| v.as_str().map(str::to_string)) {
-            if client.paths.len() < 64 || client.paths.contains_key(&path) {
+            if client.paths.len() < MAX_CLIENT_PATHS || client.paths.contains_key(&path) {
                 *client.paths.entry(path).or_default() += 1;
             }
+        }
+    }
+
+    /// One record that holds an indicator: counted for the finding the indicator gets on the
+    /// host, and kept as an example while there is room.
+    fn ioc_hit(&mut self, record: &Value, ioc: &crate::rules::Ioc) {
+        *self.ioc_matches.entry(ioc.value.clone()).or_default() += 1;
+        let time = schema::field(record, "@timestamp").and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
+        let inside = time.is_empty() || self.placed(&time) == Placed::Inside;
+        let bounded = self.period.start.is_some() || self.period.end.is_some();
+        let details = self.ioc_details.is_some();
+        let hits = self.ioc_hits.entry((text(record, "host").to_string(), ioc.value.clone())).or_default();
+        hits.note.clone_from(&ioc.note);
+        hits.total += 1;
+        *hits.artifacts.entry(text(record, "artifact").to_string()).or_default() += 1;
+        if time.is_empty() {
+            hits.untimed += 1;
+        } else {
+            stamp(&mut hits.first, &mut hits.last, &time);
+            if inside {
+                hits.inside += 1;
+                stamp(&mut hits.first_inside, &mut hits.last_inside, &time);
+            } else {
+                hits.outside += 1;
+            }
+        }
+        // An example inside the period is worth more than one outside it.
+        let better = inside && !time.is_empty() && hits.examples.iter().any(|(is_inside, _)| !is_inside);
+        let room = hits.examples.len() < IOC_EXAMPLES;
+        if !(room || better || details) {
+            return;
+        }
+        let mut finding = Finding::of_record(record, "ioc");
+        finding.id = format!("ioc-{}", ioc.value);
+        finding.severity = Level::High;
+        finding.confidence = Confidence::High;
+        finding.category = "indicator".into();
+        finding.title = "Record matches an indicator".into();
+        let note = if ioc.note.is_empty() { String::new() } else { format!(" ({})", ioc.note) };
+        finding.reasoning = format!("the record holds the indicator `{}`{note}", ioc.value);
+        finding.validation = "Read the records around this one in the timeline".into();
+        self.bound_time(&mut finding);
+        if bounded && !time.is_empty() {
+            finding.in_period = Some(inside);
+        }
+        if let Some(out) = self.ioc_details.as_mut() {
+            if let Ok(line) = crate::findings::to_jsonl(std::slice::from_ref(&finding)) {
+                let _ = out.write_all(&line);
+            }
+        }
+        let hits = self.ioc_hits.get_mut(&(finding.host.clone(), ioc.value.clone())).expect("counted above");
+        if room {
+            hits.examples.push((inside && !time.is_empty(), finding));
+        } else if better {
+            if let Some(slot) = hits.examples.iter_mut().rev().find(|(is_inside, _)| !is_inside) {
+                *slot = (true, finding);
+            }
+        }
+    }
+
+    /// One finding per indicator and host, however many records hold it.
+    fn ioc_findings(&mut self, out: &mut Vec<Finding>) {
+        let bounded = self.period.start.is_some() || self.period.end.is_some();
+        for ((host, value), hits) in std::mem::take(&mut self.ioc_hits) {
+            let mut examples: Vec<&Finding> = hits.examples.iter().map(|(_, finding)| finding).collect();
+            examples.sort_by(|a, b| (a.time.is_none(), &a.time).cmp(&(b.time.is_none(), &b.time)));
+            let Some(first) = examples.first() else { continue };
+            let mut finding = (*first).clone();
+            let by_artifact =
+                hits.artifacts.iter().map(|(artifact, n)| format!("{artifact}: {n}")).collect::<Vec<_>>().join(", ");
+            let note = if hits.note.is_empty() { String::new() } else { format!(" ({})", hits.note) };
+            let mut reasoning = format!("the indicator `{value}`{note} is in {} records ({by_artifact})", hits.total);
+            if !hits.first.is_empty() {
+                reasoning.push_str(&format!(", from {} to {}", hits.first, hits.last));
+            }
+            if bounded {
+                reasoning.push_str(&format!("; {} inside the period", hits.inside));
+                if hits.inside > 0 {
+                    reasoning.push_str(&format!(" ({} to {})", hits.first_inside, hits.last_inside));
+                }
+                reasoning.push_str(&format!(", {} outside it", hits.outside));
+            }
+            if hits.untimed > 0 {
+                reasoning.push_str(&format!("; {} have no time of their own", hits.untimed));
+            }
+            finding.host = host;
+            finding.title = "Records match an indicator".into();
+            finding.reasoning = reasoning;
+            finding.validation =
+                "Read the records around each match in the timeline; `--ioc-details` writes every match".into();
+            let time = if hits.inside > 0 { &hits.first_inside } else { &hits.first };
+            finding.time = (!time.is_empty()).then(|| time.clone());
+            finding.time_note = if finding.time.is_none() {
+                "none of the matching records has a time of its own".into()
+            } else if bounded && hits.inside > 0 {
+                "the first matching record inside the period".into()
+            } else {
+                "the first matching record".into()
+            };
+            finding.in_period = (bounded && finding.time.is_some()).then_some(hits.inside > 0);
+            finding.source_line = None;
+            finding.source_offset = None;
+            finding.source_path =
+                if hits.artifacts.len() == 1 && examples.iter().all(|e| e.source_path == first.source_path) {
+                    first.source_path.clone()
+                } else {
+                    String::new()
+                };
+            if hits.artifacts.len() > 1 {
+                finding.artifact = String::new();
+            }
+            finding.evidence = json!({
+                "indicator": value,
+                "records": hits.total,
+                "inside_period": bounded.then_some(hits.inside),
+                "outside_period": bounded.then_some(hits.outside),
+                "without_time": hits.untimed,
+                "by_artifact": hits.artifacts,
+                "examples": examples.iter().map(|e| json!({
+                    "artifact": e.artifact, "source_path": e.source_path, "source_line": e.source_line,
+                    "time": e.time, "in_period": e.in_period,
+                    "record": serde_json::from_str::<Value>(&e.evidence).unwrap_or(Value::Null),
+                })).collect::<Vec<_>>(),
+            })
+            .to_string();
+            out.push(finding);
+        }
+        if let Some(mut details) = self.ioc_details.take() {
+            let _ = details.flush();
         }
     }
 
@@ -662,6 +1033,7 @@ impl<'a> Detector<'a> {
         let artifact = text(record, "artifact");
         if artifact == "bodyfile" {
             self.setuid(record, &mut out);
+            self.exposed_secret(record, &mut out);
         } else {
             let persistence = self.persistence(record, &mut out);
             self.commands(record, persistence, &mut out);
@@ -682,18 +1054,7 @@ impl<'a> Detector<'a> {
         }
         let iocs = self.iocs;
         for ioc in iocs.find(raw) {
-            *self.ioc_matches.entry(ioc.value.clone()).or_default() += 1;
-            let mut finding = Finding::of_record(record, "ioc");
-            finding.id = format!("ioc-{}", ioc.value);
-            finding.severity = Level::High;
-            finding.confidence = Confidence::High;
-            finding.category = "indicator".into();
-            finding.title = "Record matches an indicator".into();
-            let note = if ioc.note.is_empty() { String::new() } else { format!(" ({})", ioc.note) };
-            finding.reasoning = format!("the record holds the indicator `{}`{note}", ioc.value);
-            finding.validation = "Read the records around this one in the timeline".into();
-            self.bound_time(&mut finding);
-            self.push(&mut out, finding);
+            self.ioc_hit(record, ioc);
         }
         out
     }
@@ -701,6 +1062,9 @@ impl<'a> Detector<'a> {
     /// The counts kept for web and proxy logs, as findings and as a summary for the report.
     pub fn finish(&mut self) -> (Vec<Finding>, Value) {
         let mut out = Vec::new();
+        self.ioc_findings(&mut out);
+        self.repeated_findings(&mut out);
+        let bounded = self.period.start.is_some() || self.period.end.is_some();
         let mut summary = Vec::new();
         let web = std::mem::take(&mut self.web);
         for ((host, artifact), log) in &web {
@@ -717,10 +1081,12 @@ impl<'a> Detector<'a> {
                 "host": host, "artifact": artifact, "requests": log.total, "first": log.first, "last": log.last,
                 "statuses": log.statuses.iter().map(|(k, v)| (k.to_string(), json!(v))).collect::<serde_json::Map<_, _>>(),
                 "no_server": log.no_server, "connection_errors": log.connection_errors, "clients": log.clients.len(),
+                "requests_inside_period": bounded.then_some(log.inside_total),
                 "clients_not_all_counted": log.clients_dropped,
                 "top_clients": clients.iter().take(10).map(|(ip, c)| json!({
                     "client": ip, "requests": c.total, "server_errors": c.server_errors, "no_server": c.no_server,
                     "connection_errors": c.connection_errors, "first": c.first, "last": c.last,
+                    "requests_outside_period": bounded.then_some(c.outside),
                     "statuses": c.statuses.iter().map(|(k, v)| (k.to_string(), json!(v))).collect::<serde_json::Map<_, _>>(),
                 })).collect::<Vec<_>>(),
             }));
@@ -732,13 +1098,25 @@ impl<'a> Detector<'a> {
                 finding.category = "web".into();
                 finding.title = title.to_string();
                 finding.time = (!time.is_empty()).then(|| time.to_string());
-                finding.time_note = "the first of the counted requests".into();
+                finding.time_note = if bounded {
+                    "the first of the counted requests; only requests inside the period are counted".into()
+                } else {
+                    "the first of the counted requests".into()
+                };
                 finding.reasoning = reasoning;
                 finding.validation = validation.to_string();
                 finding.evidence = String::new();
                 finding
             };
             for (ip, client) in &clients {
+                let beyond = if client.outside > 0 {
+                    format!(
+                        "; {} more requests from this client lie outside the period ({} to {}) and are not counted here",
+                        client.outside, client.outside_first, client.outside_last
+                    )
+                } else {
+                    String::new()
+                };
                 let answered: u64 = client.statuses.values().sum();
                 if client.total >= 20 && answered > 0 && client.server_errors * 10 >= answered * 9 {
                     let seconds = span(&client.first, &client.last).unwrap_or(0.0);
@@ -754,20 +1132,20 @@ impl<'a> Detector<'a> {
                         "One client's requests were almost all answered with a server error",
                         &client.first,
                         format!(
-                            "{ip} sent {} requests from {} to {}{rate}; statuses {}; {} had no server (<NOSRV>); termination states {}; most requested: {}",
+                            "{ip} sent {} requests from {} to {}{rate}; statuses {}; {} had no server (<NOSRV>); termination states {}; most requested: {}{beyond}",
                             client.total, client.first, client.last, counts(&client.statuses), client.no_server, if states.is_empty() { "none".into() } else { states }, top(client)
                         ),
                         "A request answered 5xx by the proxy with no server never reached the application: establish whether the backend was down for everyone at that time, and whether this client had answered requests before or after",
                     );
                     finding.technique = "T1595.002".into();
                     finding.tactic = "Reconnaissance".into();
-                    finding.evidence = json!({"client": ip, "requests": client.total, "statuses": counts(&client.statuses), "no_server": client.no_server}).to_string();
+                    finding.evidence = json!({"client": ip, "requests": client.total, "statuses": counts(&client.statuses), "no_server": client.no_server, "first": client.first, "last": client.last, "requests_outside_period": bounded.then_some(client.outside)}).to_string();
                     self.push(&mut out, finding);
                 }
                 if client.connection_errors >= 20 {
                     let mut finding = base(
                         "web-client-connection-errors", Level::Low, "One client's connections repeatedly failed before any request", &client.first,
-                        format!("{ip} had {} connections end before a request (TLS handshake failures and the like) from {} to {}", client.connection_errors, client.first, client.last),
+                        format!("{ip} had {} connections end before a request (TLS handshake failures and the like) from {} to {}{beyond}", client.connection_errors, client.first, client.last),
                         "Scanners and clients with an unsupported TLS version both cause this: compare with the client's other requests",
                     );
                     finding.technique = "T1595".into();
@@ -776,10 +1154,10 @@ impl<'a> Detector<'a> {
                     self.push(&mut out, finding);
                 }
             }
-            if log.no_server >= 20 {
+            if log.inside_no_server >= 20 {
                 let finding = base(
-                    "web-backend-unavailable", Level::Info, "Requests had no server to go to", &log.first,
-                    format!("{} of {} requests in {artifact} had no server (<NOSRV>): the backend was down or refusing for part of {} to {}", log.no_server, log.total, log.first, log.last),
+                    "web-backend-unavailable", Level::Info, "Requests had no server to go to", &log.inside_first,
+                    format!("{} of {} requests in {artifact}{} had no server (<NOSRV>): the backend was down or refusing for part of {} to {}", log.inside_no_server, log.inside_total, if bounded { " inside the period" } else { "" }, log.inside_first, log.inside_last),
                     "Find when the backend stopped and started in the service and system logs: requests in that time were answered by the proxy alone",
                 );
                 self.push(&mut out, finding);
@@ -962,6 +1340,11 @@ mod tests {
             records.push(json!({"host":"web01","artifact":"haproxy-log","source_path":"var/log/haproxy.log","source_offset":9000 + n,"time":"2026-12-04T19:00:00Z",
                 "client_ip":"198.51.100.20","backend":"app","server":"s1","status":200,"termination_state":"----","method":"GET","request":"GET / HTTP/1.1","error":""}));
         }
+        // The same client goes on after the period: those requests are counted apart.
+        for n in 0..100 {
+            records.push(json!({"host":"web01","artifact":"haproxy-log","source_path":"var/log/haproxy.log","source_offset":20000 + n,"time":format!("2026-12-06T08:00:{:02}Z", n % 60),
+                "client_ip":"203.0.113.9","backend":"app","server":"<NOSRV>","status":503,"termination_state":"SC--","method":"GET","request":"GET /zq7probe/x HTTP/1.1","error":""}));
+        }
         let iocs = Iocs::from_text("zq7probe\n").unwrap();
         let out = run(&records, &iocs, &no_lookup);
         let aggregate: Vec<&Finding> = out.iter().filter(|f| f.detector == "aggregate").collect();
@@ -973,9 +1356,116 @@ mod tests {
         let reasoning = &aggregate[0].reasoning;
         assert!(reasoning.starts_with("203.0.113.9 sent 640 requests from 2026-12-04T20:00:00Z to 2026-12-04T20:10:39Z, 60.1 per minute; statuses 503: 640; 640 had no server"), "{reasoning}");
         assert!(reasoning.contains("SC--: 640") && reasoning.contains("/zq7probe/x (640)"), "{reasoning}");
+        assert!(
+            reasoning.ends_with("; 100 more requests from this client lie outside the period (2026-12-06T08:00:00Z to 2026-12-06T08:00:59Z) and are not counted here"),
+            "{reasoning}"
+        );
         assert_eq!(aggregate[0].in_period, Some(true));
-        // The indicator is in 640 records: 500 are written, the rest counted.
-        assert_eq!(out.iter().filter(|f| f.detector == "ioc").count(), 500);
+        assert!(
+            aggregate[1].reasoning.starts_with("640 of 670 requests in haproxy-log inside the period"),
+            "{}",
+            aggregate[1].reasoning
+        );
+        // The indicator is in 740 records: one finding says so, with a few of them as examples.
+        let indicator: Vec<&Finding> = out.iter().filter(|f| f.detector == "ioc").collect();
+        assert_eq!(indicator.len(), 1);
+        let finding = indicator[0];
+        assert_eq!((finding.id.as_str(), finding.in_period), ("ioc-zq7probe", Some(true)));
+        assert_eq!(finding.time.as_deref(), Some("2026-12-04T20:00:00Z"));
+        assert_eq!(
+            finding.reasoning,
+            "the indicator `zq7probe` is in 740 records (haproxy-log: 740), from 2026-12-04T20:00:00Z to 2026-12-06T08:00:59Z; \
+             640 inside the period (2026-12-04T20:00:00Z to 2026-12-04T20:10:39Z), 100 outside it"
+        );
+        let evidence: Value = serde_json::from_str(&finding.evidence).unwrap();
+        assert_eq!((evidence["records"].as_u64(), evidence["inside_period"].as_u64()), (Some(740), Some(640)));
+        let examples = evidence["examples"].as_array().unwrap();
+        assert_eq!(examples.len(), 5);
+        assert!(examples.iter().all(|e| e["in_period"] == true && e["record"]["client_ip"] == "203.0.113.9"));
+    }
+
+    #[test]
+    fn every_indicator_match_can_be_written_as_well() {
+        use std::sync::{Arc, Mutex};
+        struct Shared(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Shared {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let rules = RuleSet::default();
+        let iocs = Iocs::from_text("zq7probe\n").unwrap();
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let mut detector = Detector::new(&rules, &iocs, Period { start: None, end: None }, &no_lookup, HashMap::new());
+        detector.write_ioc_details(Box::new(Shared(written.clone())));
+        for n in 0..40 {
+            let record = json!({"host":"web01","artifact":"bash-history","source_path":"root/.bash_history","source_line":n,"command":"curl http://zq7probe.example/x"});
+            assert!(detector.evaluate(&record, record.to_string().as_bytes()).is_empty());
+        }
+        let out = detector.finish().0;
+        assert_eq!(out.len(), 1);
+        assert_eq!((out[0].time.as_deref(), out[0].in_period), (None, None));
+        assert!(
+            out[0].reasoning.ends_with("is in 40 records (bash-history: 40); 40 have no time of their own"),
+            "{}",
+            out[0].reasoning
+        );
+        assert_eq!(written.lock().unwrap().iter().filter(|b| **b == b'\n').count(), 40);
+    }
+
+    #[test]
+    fn a_program_run_again_and_again_is_one_finding() {
+        let run_of = |n: u32, command: &str| {
+            json!({"host":"web01","artifact":"audit-log","source_path":"var/log/audit/audit.log","source_line":n,
+                   "time":format!("2026-12-04T20:00:{n:02}Z"),"type":"EXECVE","command":command})
+        };
+        let mut records: Vec<Value> = (0..40)
+            .map(|n| run_of(n, "/home/alice/.vscode-server/cli/servers/Stable-0a1b/server/node /srv/app.js --port 9"))
+            .collect();
+        records.extend((0..3).map(|n| run_of(50 + n, "/home/alice/.cache/.x/agent --quiet")));
+        let out = run(&records, &Iocs::empty(), &no_lookup);
+        let hidden: Vec<&Finding> = out.iter().filter(|f| f.id == "command-runs-hidden-path").collect();
+        assert_eq!(hidden.len(), 2, "{:?}", hidden.iter().map(|f| &f.reasoning).collect::<Vec<_>>());
+        let (agent, editor) = (hidden[0], hidden[1]);
+        // The editor's server: low, once, with the count. The other program stays a lead.
+        assert_eq!((editor.severity, editor.time.as_deref()), (Level::Low, Some("2026-12-04T20:00:00Z")));
+        assert!(
+            editor.reasoning.ends_with("/server/node was run 40 times in the records searched, from 2026-12-04T20:00:00Z to 2026-12-04T20:00:39Z"),
+            "{}",
+            editor.reasoning
+        );
+        assert_eq!(agent.severity, Level::Medium);
+        assert!(agent.reasoning.contains("/home/alice/.cache/.x/agent was run 3 times"), "{}", agent.reasoning);
+    }
+
+    #[test]
+    fn secret_files_every_account_can_read() {
+        let mut records = vec![
+            listed("/etc/pki/tls/private/web01.key", "-rw-r--r--", 0, 0),
+            listed("/etc/shadow", "-rw-r--r--", 0, 0),
+            listed("/home/alice/.ssh/id_ed25519", "-rw-------", 1000, 1000),
+            listed("/etc/pki/tls/private/other.key", "-rw-r-----", 0, 0),
+            listed("/etc/pki/tls/certs/web01.pem", "-rw-r--r--", 0, 0),
+            listed("/usr/share/doc/openssl/example.key", "-rw-r--r--", 0, 0),
+            listed("/var/lib/unbound/root.key", "-rw-r--r--", 0, 0),
+            listed("/etc/ssl/private", "drwxr-xr-x", 0, 0),
+        ];
+        for record in &mut records {
+            record["size"] = json!(1704);
+        }
+        let out = run(&records, &Iocs::empty(), &no_lookup);
+        assert_eq!(
+            ids(&out),
+            [("secret-file-world-readable", Level::High), ("secret-file-world-readable", Level::Critical)]
+        );
+        assert_eq!(
+            out[0].reasoning,
+            "/etc/pki/tls/private/web01.key is a private key, by its name with mode 0644 (uid 0, gid 0, from the file listing): every account on the host can read it"
+        );
     }
 
     #[test]

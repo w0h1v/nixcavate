@@ -9,7 +9,7 @@ use nixcavate_artifacts::Artifact;
 use nixcavate_core::manifest::{HostEntry, Manifest, Status, MANIFEST_NAME, SCHEMA_VERSION};
 use nixcavate_core::{Basis, Format, Target, Timestamp};
 use nixcavate_source::{discover, discover_with, Host, Os, Retention, Source};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -40,7 +40,7 @@ pub struct Parsed<'a> {
 }
 
 /// Folder inside each host's output that holds its sorted timeline runs.
-const RUNS_DIR: &str = "_timeline";
+pub(crate) const RUNS_DIR: &str = "_timeline";
 /// Archives and disk images (the first E01 segment, raw images) found directly in a directory.
 const ARCHIVE_SUFFIXES: [&str; 14] = [
     ".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.zst", ".tar.xz", ".txz", ".zip", ".e01", ".dd", ".raw",
@@ -135,6 +135,7 @@ pub fn parse_with(options: &Options, then: &mut dyn FnMut(&Parsed) -> Result<(),
                     timezone_name: host.zone.name.clone(),
                     timezone_source: host.zone.source.as_str().to_string(),
                     timezone_confidence: host.zone.confidence.as_str().to_string(),
+                    source_warnings: host.source.warnings.clone(),
                     output_dir: dir.clone()?,
                 })
             })
@@ -346,7 +347,8 @@ fn open_all(paths: &[PathBuf], first: Option<&Path>, index: usize, opening: &Ope
             .map(|(i, path)| {
                 let keep = &keep;
                 scope.spawn(move || {
-                    Source::open_retaining(path, keep, retention, &scratch.join(format!("source-{}", index + i)))
+                    let scratch = scratch.join(format!("source-{}", index + i));
+                    Source::open_among(path, keep, retention, &scratch, paths)
                 })
             })
             .collect();
@@ -366,7 +368,51 @@ fn open_all(paths: &[PathBuf], first: Option<&Path>, index: usize, opening: &Ope
             Err(_) => return Err(format!("{}: reading the archive panicked", path.display())),
         }
     }
+    release_joined(&mut sources);
     Ok(sources)
+}
+
+/// A volume that the system of one image mounts from another image was read as part of that
+/// system. Its own image, when it is an input too, must not list it a second time as a host
+/// of its own: it is taken out there, and an image left with nothing is dropped.
+fn release_joined(sources: &mut Vec<Source>) {
+    // (the image that holds the volume, the volume) -> the images that joined it
+    let mut claimed: BTreeMap<(usize, String), Vec<usize>> = BTreeMap::new();
+    for (claimer, source) in sources.iter().enumerate() {
+        for (file, volume) in source.joined() {
+            let owner = sources.iter().position(|other| resolved(&other.path) == resolved(file));
+            if let Some(owner) = owner.filter(|owner| *owner != claimer) {
+                claimed.entry((owner, volume.clone())).or_default().push(claimer);
+            }
+        }
+    }
+    let mut emptied = Vec::new();
+    for ((owner, volume), claimers) in &claimed {
+        let names: Vec<String> = claimers.iter().map(|c| sources[*c].path.display().to_string()).collect();
+        let held = sources[*owner].path.display().to_string();
+        sources[*owner].release(volume);
+        if claimers.len() > 1 {
+            let warning = format!(
+                "{volume} of {held} was read as part of more than one system in this run ({}): at most one of \
+                 them mounts it",
+                names.join(", ")
+            );
+            eprintln!("nixcavate: {warning}");
+            for claimer in claimers {
+                sources[*claimer].warnings.push(warning.clone());
+            }
+        } else {
+            eprintln!("nixcavate: {held}: {volume} is read as part of the system in {}", names[0]);
+        }
+        if sources[*owner].entries().is_empty() && !emptied.contains(owner) {
+            emptied.push(*owner);
+        }
+    }
+    let mut index = 0;
+    sources.retain(|_| {
+        index += 1;
+        !emptied.contains(&(index - 1))
+    });
 }
 
 /// The evidence itself, plus any archives directly inside an evidence directory. A directory
@@ -417,7 +463,7 @@ fn unique_dir(name: &str, taken: &mut HashSet<String>) -> String {
 }
 
 /// Names in the output directory that a host folder must not take.
-const RESERVED_NAMES: [&str; 9] = [
+const RESERVED_NAMES: [&str; 10] = [
     MANIFEST_NAME,
     "timeline.csv",
     "timeline.json",
@@ -426,6 +472,7 @@ const RESERVED_NAMES: [&str; 9] = [
     crate::analyze::FILES_NAME,
     crate::analyze::HASHES_NAME,
     crate::analyze::SUMMARY_NAME,
+    crate::analyze::IOC_DETAILS_NAME,
     crate::coverage::COVERAGE_NAME,
 ];
 

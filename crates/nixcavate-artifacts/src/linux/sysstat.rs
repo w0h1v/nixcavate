@@ -427,8 +427,8 @@ fn parse(input: &Input, sink: &mut Sink) -> Result<()> {
     let bad = |why: &str| Error::format(format!("sysstat file header: {why}"));
     if u32_at(&data, 8) != Some(HEADER_SIZE as u32) {
         return Err(Error::skipped(format!(
-            "unsupported sysstat file version {version}: header size {:?}",
-            u32_at(&data, 8)
+            "unsupported sysstat file version {version}: its header is {} bytes, and only the {HEADER_SIZE}-byte header of sysstat 12.5 and later is read",
+            u32_at(&data, 8).unwrap_or(0)
         )));
     }
     let header = data.get(MAGIC_SIZE..MAGIC_SIZE + HEADER_SIZE).ok_or_else(|| bad("truncated"))?;

@@ -414,3 +414,63 @@ fn yara_rules_scan_the_triaged_files() {
     assert_eq!(strict.status.code(), Some(2), "{}", text(&strict.stderr));
     assert!(text(&strict.stderr).contains("broken.yar"), "{}", text(&strict.stderr));
 }
+
+/// An indicator is one finding per host however many records hold it; every match is written
+/// only on request; `--compact` leaves the analysis and removes what it was made from.
+#[test]
+fn indicators_are_one_finding_and_compact_keeps_only_the_analysis() {
+    let scratch = Scratch::new("compact");
+    let evidence = scratch.path("uac-web01-linux-20261205020000.tar.gz");
+    write_tar_gz(&evidence, &collection());
+    fs::write(
+        scratch.path("iocs.txt"),
+        "203.0.113.9
+",
+    )
+    .unwrap();
+    let out = scratch.path("out");
+    let run = nixcavate(&[
+        "analyze",
+        "-f",
+        evidence.to_str().unwrap(),
+        "-o",
+        out.to_str().unwrap(),
+        "-q",
+        "--ioc",
+        scratch.path("iocs.txt").to_str().unwrap(),
+        "--ioc-details",
+        "--compact",
+    ]);
+    assert!(run.status.success(), "{}", text(&run.stderr));
+    let findings = lines(&out.join("findings.jsonl"));
+    let indicator: Vec<&serde_json::Value> = findings.iter().filter(|f| f["detector"] == "ioc").collect();
+    assert_eq!(indicator.len(), 1, "{indicator:?}");
+    let evidence: serde_json::Value = serde_json::from_str(indicator[0]["evidence"].as_str().unwrap()).unwrap();
+    let records = evidence["records"].as_u64().unwrap();
+    assert!(records >= 300, "{evidence}");
+    assert!(evidence["examples"].as_array().unwrap().len() <= 5);
+    assert_eq!(lines(&out.join("ioc-matches.jsonl")).len() as u64, records);
+
+    let coverage: serde_json::Value = serde_json::from_slice(&fs::read(out.join("coverage.json")).unwrap()).unwrap();
+    assert_eq!(coverage["parsed_records_kept"], false);
+    let mut left: Vec<String> =
+        fs::read_dir(&out).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    left.sort();
+    assert_eq!(
+        left,
+        [
+            "artifact-hashes.csv",
+            "coverage.json",
+            "findings.jsonl",
+            "ioc-matches.jsonl",
+            "manifest.json",
+            "summary.md",
+            "suspicious-files.jsonl",
+            "timeline.jsonl"
+        ]
+    );
+
+    let version = nixcavate(&["--version"]);
+    let shown = text(&version.stdout);
+    assert!(shown.contains("commit: ") && shown.contains("target: ") && shown.contains("features: "), "{shown}");
+}

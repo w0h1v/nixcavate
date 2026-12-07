@@ -27,6 +27,12 @@ Into the output directory, beside the per-host folders and `manifest.json` of an
 | `timeline.jsonl` | The merged timeline, cut to `--start` and `--end` |
 | `coverage.json` | What was collected, parsed and searched, per host and artifact |
 | `summary.md` | The same for a reader: hosts and zones, findings by check, what was searched, gaps |
+| `ioc-matches.jsonl` | With `--ioc-details`: every record that holds an indicator, as a finding |
+
+`--compact` keeps only these files and `manifest.json`: once they are written it deletes the
+parsed records of each host and the timeline's intermediate files, which are most of what a
+run writes (several times the size of the evidence). `coverage.json` then has
+`parsed_records_kept: false`, and `super-timeline` cannot be run on the directory again.
 
 Exit codes are those of `auto-parse` (see [OUTPUT.md](OUTPUT.md)).
 
@@ -62,7 +68,13 @@ A shell history without timestamps gives findings with `time: null`. The file's 
 time is offered as an upper bound in `time_note`, not as the time of the command.
 
 One check writes at most 500 findings for one host; the rest are counted in
-`coverage.json` (`detection.findings_not_written`).
+`coverage.json` (`detection.findings_not_written`). An indicator is one finding for one
+host, however many records hold it, and so is a program run from a hidden or temporary path:
+the finding shows the earliest run and says how many there were and over what time. Such a
+program under the hidden directory a development tool installs itself in (`.vscode-server`,
+`.cursor-server`, `.nvm`, `.cargo/bin`, `.rustup`, `.pyenv`, `.sdkman`, `.local/bin`,
+`.dotnet`) is `low` and not `medium`: that is where those tools run from, and also somewhere
+a program can be put to pass for one.
 
 ## Detectors
 
@@ -85,13 +97,20 @@ that is world-writable, writable by a non-root group, owned by another account, 
 directory others can write to, or missing. Owner and mode come from the collection's file
 listing (the UAC body file) when there is one, else from the collected copy of the file;
 `reasoning` says which. Without a file listing a missing target cannot be told, and
-`coverage.json` says so. Setuid files outside the system directories are reported from the
+`coverage.json` says so. Private keys (by name: `*.key`, `id_rsa`, SSH host keys, keytabs,
+`.pem` files under a `private` directory) and password-hash files that the listing shows as
+readable by every account are reported as `secret-file-world-readable`; the listing has no
+content, so a key named otherwise is not seen and a `.key` file that is not a private key
+is reported (the DNSSEC trust anchors are left out). Setuid files outside the system directories are reported from the
 listing.
 
 **`aggregate`** counts web and proxy requests per client: a client whose requests were almost
 all answered 5xx (with the status distribution, `<NOSRV>` count, termination states, first
 and last request, rate and most requested paths), repeated connection errors (TLS handshake
-failures), and a backend with no server.
+failures), and a backend with no server. With `--start` or `--end`, only the requests inside
+the period are counted, so a finding marked `in_period` describes that period and nothing
+after it; the client's requests outside it are given as a count with their first and last
+time.
 
 **`file-triage`** and **`secret`** are described below. **`rule`**, **`sigma`** and **`ioc`**
 are the rules and indicators you give it, and the built-in rule pack.
@@ -112,7 +131,14 @@ Each file gets a record in `suspicious-files.jsonl`: `path`, `place`, `size`, `m
 (`elf`, `script`, `java-class`, `java-archive`, `zip`, `text`, ...), `shebang`, `entropy`,
 `executable`, `hidden`, `endpoints` (URLs and addresses written in it), `capabilities` (what
 its strings suggest it can do), `credential_material`, `indicators` and `reasons`.
-Configuration files are listed only when they hold credential material.
+Configuration files are listed only when they hold credential material; those read and not
+listed are counted in `coverage.json` (`files_read_not_listed`).
+
+A program in a temporary directory is rated by what is around it. A shared library among
+four or more in one tree (`/tmp/build-root/usr/lib64/*.so`), with nothing else to single it
+out, is `low`: an unpacked package or a runtime's cache. A library on its own is `medium`. A
+program, or a library that is hidden, setuid, names a numeric network address, has a
+capability in its strings, or matches an indicator, is `high`.
 
 It is bounded: `--max-file-size` (32 MiB) for one file and `--max-triage-size` (2048 MiB) for
 the run. A file over either is listed with `content_read: false`. In a compressed tar, which
@@ -125,7 +151,7 @@ Triage describes credential material and never copies it:
 
 | What | Reported |
 |---|---|
-| Kerberos service tickets and AS-REP replies (`$krb5tgs$`, `$krb5asrep$`) | Account, realm, service, encryption type, line, a fingerprint; per file the counts by encryption type and the tool's error lines by Kerberos error code |
+| Kerberos service tickets and AS-REP replies (`$krb5tgs$`, `$krb5asrep$`, and logs of tagged `\|`-separated lines such as `TGS_AES\|requester\|service\|account\|etype=18\|...` and `TGSERR\|...\|7(S_PRINCIPAL_UNKNOWN)`) | Account, realm, service, encryption type, line, a fingerprint; per file the counts by encryption type and the tool's error lines by Kerberos error code |
 | Directory dumps (LDIF, `ldapdomaindump` JSON) | Counts: accounts, computers, service principal names, accounts without pre-authentication, LAPS and password attributes |
 | Group Policy Preferences `cpassword`, auto-logon `DefaultPassword` | Account, line, length |
 | PEM private keys | Key type, whether encrypted, a fingerprint |
@@ -159,6 +185,12 @@ Every record and every triaged file (content, path and SHA-256) is searched, wit
 to case. An address, a hash and a domain must stand alone (`10.0.0.1` does not match in
 `110.0.0.12`). Values under four characters are refused. `coverage.json` lists each
 indicator as `matched` or `searched_no_match`.
+
+An indicator gets one finding per host: how many records hold it, in which artifacts, from
+when to when, how many inside and outside the period, and up to five of the records as
+examples (those inside the period first) in `evidence`. `--ioc-details` also writes every
+matching record to `ioc-matches.jsonl`. A triaged file that holds an indicator is a finding
+of its own.
 
 ## Rules
 
@@ -231,7 +263,10 @@ any rejected rule stop the run instead.
 ### YARA
 
 A build with `--features yara` scans the triaged files with YARA-X rules
-(`--yara-rules PATH`, `.yar` and `.yara` files). Rules are compiled once; a file is scanned
+(`--yara-rules PATH`, `.yar` and `.yara` files). Rules are compiled once, before any evidence
+is read, so `--strict-rules` stops at once on a rule file that does not compile. Without it
+the file is recorded with the compiler's message and the others are used (`partial: true`);
+when no rule compiles the detector is `not_searched`, not `searched_no_match`. A file is scanned
 for at most 20 seconds; a match is reported by rule name, namespace, tags and the rule's
 `description` and `severity` metadata. Matched bytes are not copied into the finding.
 `coverage.json` records each rule file with its SHA-256, the number of rules, and the files

@@ -646,3 +646,104 @@ fn real_acquisition_matches_a_real_mount() {
     println!("checked {checked} files: {bad} differ, {missing} are missing");
     assert!(checked > 0 && bad == 0 && missing == 0);
 }
+
+// One host across several images: the root on one disk, a volume it mounts on another.
+
+/// Bytes of the logical volume `datavg-data` in the data disks below: four extents.
+const DATA_LV: u64 = 4 * 4096;
+
+/// A disk that is one physical volume of a volume group `datavg` with the id `id`, holding the
+/// logical volume `data`; and the text of its metadata, as `etc/lvm/backup/datavg` holds it.
+fn data_disk(id: &str) -> (Shared, String) {
+    use lvm::testing::{lv, metadata, pv_image, segment, uuid, Mem};
+    let text = metadata("datavg", 1, &[uuid('A')], &lv("data", &segment(1, 0, 4, 0, 2))).replace("vg-id-0", id);
+    (Arc::new(Mem(pv_image(&uuid('A'), &text, 512, 16, 1))), text)
+}
+
+/// The boot disk (the root on p2, with `root` as its files) beside the disks `beside`. The
+/// logical volume of a data disk holds [`data_files`].
+fn boot_disk_beside(root: Vec<(&str, &str)>, beside: Vec<(&str, Shared)>) -> (Source, Vec<String>) {
+    let files = |files: Vec<(&str, &str)>| -> Vec<(String, Vec<u8>)> {
+        files.into_iter().map(|(p, c)| (p.to_string(), c.as_bytes().to_vec())).collect()
+    };
+    let (root, data) = (files(root), files(data_files()));
+    let open = move |p: Part| -> Vec<Opened> {
+        if p.start == ROOT * 512 {
+            vec![Box::new(Files { files: root.clone(), fstab_claims: None })]
+        } else if p.start == 0 && p.len == DATA_LV {
+            vec![Box::new(Files { files: data.clone(), fstab_claims: None })]
+        } else {
+            Vec::new()
+        }
+    };
+    let boot: Shared = Arc::new(partitions::testing::Sparse::load("gpt512.parts"));
+    let source = Source::from_images(Path::new("boot.raw"), boot, &open, beside).unwrap();
+    let warnings = source.warnings.clone();
+    (source, warnings)
+}
+
+const MOUNTS_DATA: &str = "/dev/sda2 / ext4 d 0 1
+/dev/mapper/datavg-data /data xfs d 0 2
+";
+
+#[test]
+fn a_volume_on_another_image_joins_the_root_that_mounts_it() {
+    let (disk, _) = data_disk("vg-id-0");
+    let (source, warnings) = boot_disk_beside(root_files(MOUNTS_DATA), vec![("data.raw", disk.clone())]);
+    let all = paths(&source);
+    assert!(all.contains(&"p2/[root]/data/kernel") && all.contains(&"p2/[root]/data/sub/deep"), "{all:?}");
+    assert!(!all.iter().any(|p| p.starts_with("datavg-data/")), "{all:?}");
+    assert_eq!(linux_hosts(&source), 1);
+    assert_eq!(&*source.read(source.entry("p2/[root]/data/sub/deep").unwrap()).unwrap(), b"d");
+    assert_eq!(source.joined(), [(PathBuf::from("data.raw"), "datavg-data".to_string())]);
+    // Nothing on the root says which `datavg` it has: the note says the name was all there was.
+    let note = "read from other images, as part of it: datavg-data from data.raw, matched by its name only";
+    assert!(warnings.iter().any(|w| w.contains(note)), "{warnings:?}");
+
+    // The data disk as an input of its own lists the volume too, until it is taken out.
+    let open = |p: Part| -> Vec<Opened> {
+        let files = data_files().into_iter().map(|(p, c)| (p.to_string(), c.as_bytes().to_vec())).collect();
+        if p.len == DATA_LV {
+            vec![Box::new(Files { files, fstab_claims: None })]
+        } else {
+            Vec::new()
+        }
+    };
+    let mut alone = Source::from_image(Path::new("data.raw"), disk, &open).unwrap();
+    assert!(alone.entry("datavg-data/[root]/kernel").is_some());
+    assert!(alone.release("datavg-data") > 0 && alone.entries().is_empty());
+
+    // With no mount that names it, the other image is left alone.
+    let (source, warnings) = boot_disk_beside(
+        root_files(
+            "/dev/sda2 / ext4 d 0 1
+",
+        ),
+        vec![("data.raw", data_disk("vg-id-0").0)],
+    );
+    assert!(source.joined().is_empty() && warnings.is_empty(), "{warnings:?}");
+}
+
+#[test]
+fn a_volume_group_is_joined_only_when_it_is_the_one_the_system_has() {
+    let (disk, text) = data_disk("vg-id-0");
+    // The system's backup of the group's metadata names the same group: joined, and not "by name".
+    let mut root = root_files(MOUNTS_DATA);
+    root.push(("etc/lvm/backup/datavg", &text));
+    let (source, warnings) = boot_disk_beside(root, vec![("data.raw", disk)]);
+    assert!(source.entry("p2/[root]/data/kernel").is_some());
+    assert!(!warnings.iter().any(|w| w.contains("by its name only")), "{warnings:?}");
+
+    // Another machine's disk with a group of the same name: not joined, and said.
+    let mut root = root_files(MOUNTS_DATA);
+    root.push(("etc/lvm/backup/datavg", &text));
+    let (source, warnings) = boot_disk_beside(root, vec![("other.raw", data_disk("vg-id-9").0)]);
+    assert!(source.entry("p2/[root]/data/kernel").is_none() && source.joined().is_empty());
+    assert!(warnings.iter().any(|w| w.contains("not the one this system's etc/lvm/backup describes")), "{warnings:?}");
+
+    // Two disks that both answer to the name, and no backup to tell them apart: neither.
+    let beside = vec![("a.raw", data_disk("vg-id-1").0), ("b.raw", data_disk("vg-id-2").0)];
+    let (source, warnings) = boot_disk_beside(root_files(MOUNTS_DATA), beside);
+    assert!(source.joined().is_empty() && source.entry("p2/[root]/data/kernel").is_none());
+    assert!(warnings.iter().any(|w| w.contains("2 volumes of the other images answer to")), "{warnings:?}");
+}

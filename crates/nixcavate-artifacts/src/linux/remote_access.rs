@@ -878,6 +878,11 @@ fn vscode_line<'a>(input: &Input, line: &'a str) -> Option<Parsed<'a>> {
         "tunnel",
         "logged in",
     ];
+    // The server's banner, each line of it starting with `*`, may come before the first dated
+    // line: part of the log, with no time of its own.
+    if line.starts_with('*') {
+        return Some(Parsed { time: None, level: None, source: None, pid: None, message: line, timeline: false });
+    }
     if let Some(rest) = line.strip_prefix('[') {
         let (stamp, rest) = rest.split_once("] ")?;
         let (time, _) = parse_iso8601(stamp.as_bytes())?;
@@ -893,7 +898,9 @@ fn vscode_line<'a>(input: &Input, line: &'a str) -> Option<Parsed<'a>> {
     }
     let (time, used) = parse_iso8601(line.as_bytes())?;
     let rest = line.get(used..)?.trim_start();
-    let (level, message) = rest.strip_prefix('[')?.split_once("] ")?;
+    // A line may end at its level: the server writes an empty message when it starts.
+    let (level, message) = rest.strip_prefix('[')?.split_once(']')?;
+    let message = message.trim_start();
     Some(Parsed {
         time: Some(timestamp(input, &time)),
         level: Some(level),
@@ -1393,6 +1400,31 @@ mod tests {
         assert!(
             out.contains("\"time\":\"2026-11-13T01:30:31Z\"") && out.contains("Peer Connection Initiated"),
             "{out}"
+        );
+    }
+
+    /// The VS Code server's own log may open with a banner of `*` lines, or with a dated line
+    /// that has no message.
+    #[test]
+    fn a_vscode_server_log_is_read_from_its_first_line() {
+        let banner = b"*\n* Visual Studio Code Server\n*\n* By using the software, you agree to\n* the Visual Studio Code Server License Terms.\n*\n2026-11-13 01:18:34.357 [info] Extension host agent started.\n";
+        let agent = run(&LOGS, "home/alice/.vscode-server/data/logs/20261113T011834/remoteagent.log", banner, 0);
+        assert!(
+            !agent.contains("--- failed")
+                && agent.contains("* Visual Studio Code Server")
+                && agent.contains("\"time\":\"2026-11-13T01:18:34.357")
+                && agent.contains("Extension host agent started."),
+            "{agent}"
+        );
+        // Or with a dated line that ends at its level, and blank lines after it.
+        let empty =
+            b"2026-11-13 01:18:34.100 [info] \n\n\n2026-11-13 01:18:34.357 [info] Extension host agent started.\n";
+        let agent = run(&LOGS, "home/alice/.vscode-server/data/logs/20261113T011834/remoteagent.log", empty, 0);
+        assert!(
+            agent.contains("\"time\":\"2026-11-13T01:18:34.100")
+                && agent.contains("\"time\":\"2026-11-13T01:18:34.357")
+                && agent.contains("Extension host agent started."),
+            "{agent}"
         );
     }
 
