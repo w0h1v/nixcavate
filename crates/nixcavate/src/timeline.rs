@@ -41,9 +41,35 @@ pub struct TimelineArgs {
     /// Replace an existing timeline file
     #[arg(short = 'C', long)]
     clobber: bool,
+    /// Merge even when several hosts are combined and the zone of one of them was assumed
+    /// to be UTC (their events may then be out of order against each other)
+    #[arg(long)]
+    accept_assumed_zone: bool,
     /// Print nothing but errors
     #[arg(short, long)]
     quiet: bool,
+}
+
+/// The timeline `analyze` writes: JSON Lines in the run directory, cut to the period. The
+/// zone question was settled before the detection pass, so it is not asked again.
+pub fn merge_for_analyze(
+    directory: &Path,
+    period: crate::coverage::Period,
+    threads: Option<usize>,
+) -> Result<(), String> {
+    run(&TimelineArgs {
+        directory: directory.to_path_buf(),
+        output: None,
+        output_type: OutputType::Jsonl,
+        sigma: Vec::new(),
+        threads,
+        start: period.start,
+        end: period.end,
+        clobber: true,
+        accept_assumed_zone: true,
+        quiet: true,
+    })
+    .map(|_| ())
 }
 
 pub fn run(args: &TimelineArgs) -> Result<u8, String> {
@@ -56,6 +82,33 @@ pub fn run(args: &TimelineArgs) -> Result<u8, String> {
     let output = args.output.clone().unwrap_or_else(|| args.directory.join(format!("timeline.{}", format.extension())));
     if output.exists() && !args.clobber {
         return Err(format!("{} exists; pass -C to replace it", output.display()));
+    }
+
+    // A host whose zone was assumed has every zone-less time (syslog, shell history) shifted
+    // by its real offset. On one host that is a caveat; across hosts it puts their events in
+    // the wrong order against each other, so it has to be accepted knowingly. A host whose
+    // events all carry their own zone (login records, the journal) is not affected.
+    let assumed: Vec<&str> = manifest
+        .hosts
+        .iter()
+        .filter(|h| h.zone_assumed() && manifest.tasks.iter().any(|t| t.host == h.name && t.zone_events > 0))
+        .map(|h| h.name.as_str())
+        .collect();
+    if !assumed.is_empty() {
+        let names = crate::report::printable(&assumed.join(", ")).into_owned();
+        if manifest.hosts.len() > 1 && !args.accept_assumed_zone {
+            return Err(format!(
+                "the zone of {names} was assumed to be UTC, and this run combines {} hosts: their events \
+                 would be ordered wrongly against each other. Parse again with --timezone <ZONE>, or pass \
+                 --accept-assumed-zone to merge anyway",
+                manifest.hosts.len()
+            ));
+        }
+        eprintln!(
+            "nixcavate: WARNING: the zone of {names} was assumed to be UTC. Events with time_basis \
+             `assumed_zone` or `inferred_year_assumed_zone` may be off by the host's real offset; \
+             parse again with --timezone <ZONE> to fix them"
+        );
     }
 
     // Runs are mapped, not read: the merge touches each page once and the OS can drop it.
@@ -106,7 +159,7 @@ pub fn run(args: &TimelineArgs) -> Result<u8, String> {
 
 /// A `--start` or `--end` value as nanoseconds since the epoch. A bare date means midnight;
 /// a time with no offset is taken as UTC, like every timestamp in the timeline.
-fn parse_time(text: &str) -> Result<i64, String> {
+pub fn parse_time(text: &str) -> Result<i64, String> {
     let full = if text.len() == 10 { format!("{text}T00:00:00Z") } else { text.to_string() };
     match parse_iso8601(full.as_bytes()) {
         Some((time, used)) if used == full.len() => time

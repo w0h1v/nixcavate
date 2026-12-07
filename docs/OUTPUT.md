@@ -70,12 +70,14 @@ Formats:
   "hosts": [
     { "name": "web01", "os": "linux", "os_version": "Debian GNU/Linux 12 (bookworm)",
       "source": "evidence/uac-web01.tar.gz", "root": "[root]",
-      "timezone": "Europe/Berlin (zone data from the evidence)", "output_dir": "web01" }
+      "timezone": "Europe/Berlin (zone data from the evidence)",
+      "timezone_name": "Europe/Berlin", "timezone_source": "evidence_zone_data",
+      "timezone_confidence": "high", "output_dir": "web01" }
   ],
   "tasks": [
     { "host": "web01", "artifact": "wtmp", "input": "var/log/wtmp", "input_offset": 0,
       "input_bytes": 768, "status": "succeeded", "error": null, "duration_ms": 1,
-      "records": 2, "records_per_sec": 1914, "events": 2,
+      "records": 2, "records_per_sec": 1914, "events": 2, "zone_events": 0,
       "first_event": "2023-11-14T22:13:20.000000Z", "last_event": "2023-11-14T22:15:00.000000Z",
       "input_modified": "2023-11-14T22:13:20Z", "warnings": [],
       "outputs": ["web01/Accounts/wtmp/var_log_wtmp.csv"],
@@ -142,6 +144,25 @@ through each run's index, not read. Imported Sigma detections are filtered the s
 results. Their rows have `artifact` `sigma-chopchopgo` or `sigma-zircolite`, `event`
 `detection`, and `source_path` set to the results file. ChopChopGo output carries no rule
 level. Detections whose time cannot be read are counted and reported, not guessed.
+
+## Host zone
+
+`timezone_source` says how a host's zone was chosen: `analyst` (`--timezone`),
+`evidence_zone_data` (zone data in the evidence), `evidence_zone_name` (a zone name in the
+evidence, resolved in `--zoneinfo` or in the IANA database built into nixcavate),
+`evidence_posix_tz` (a POSIX TZ string in the evidence) or `assumed` (nothing said: UTC).
+`timezone_confidence` is `high`, `medium` (the name comes from a place that can be stale,
+such as a collected `timedatectl`) or `low` (assumed). An assumed zone is a warning in every
+summary, and `super-timeline` refuses to merge several hosts when the zone of one was
+assumed and that host has events read with it (a task's `zone_events`: times from sources
+that record no zone, such as syslog), unless `--accept-assumed-zone` is given.
+
+## `analyze` and `coverage`
+
+`analyze` writes `findings.jsonl`, `suspicious-files.jsonl`, `artifact-hashes.csv`,
+`timeline.jsonl`, `coverage.json` and `summary.md` into the output directory; `coverage`
+writes `coverage.json`. Their fields are in [ANALYZE.md](ANALYZE.md). A host folder never
+takes one of these names.
 
 ## Exit codes
 

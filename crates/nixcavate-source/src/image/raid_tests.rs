@@ -283,6 +283,7 @@ fn an_array_over_several_image_files_is_assembled_from_the_files_beside_the_evid
     let _ = fs::remove_dir_all(dir);
 }
 
+#[cfg(unix)]
 #[test]
 fn only_regular_files_beside_the_image_are_used_and_only_the_first_32_are_examined() {
     let dir = split_dir("bound", "m-raid0", 2);

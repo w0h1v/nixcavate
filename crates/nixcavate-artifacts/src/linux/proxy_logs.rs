@@ -62,7 +62,8 @@ struct Haproxy<'a> {
     /// When syslog logged the line (the end of the request).
     logged: Option<Timestamp>,
     log_host: &'a str,
-    /// `http` or `tcp`.
+    /// `http`, `tcp`, or `connection-error` for a connection that ended before any request
+    /// (see `error`).
     mode: &'static str,
     client_ip: &'a str,
     client_port: Option<u32>,
@@ -82,6 +83,9 @@ struct Haproxy<'a> {
     termination_state: &'a str,
     method: &'a str,
     request: &'a str,
+    /// Why a connection ended before a request, in HAProxy's words (`SSL handshake failure`,
+    /// `Connection closed during SSL handshake`). Empty for a request.
+    error: &'a str,
 }
 
 impl Record for Haproxy<'_> {
@@ -93,7 +97,11 @@ impl Record for Haproxy<'_> {
         if let Some(status) = self.status {
             let _ = write!(message, " -> {status}");
         }
-        self.time.or(self.logged).map(|t| Event::new(t, "proxy_request", message)).into_iter()
+        if !self.error.is_empty() {
+            message = format!("{} -> {}: {}", self.client_ip, self.frontend, cut(self.error));
+        }
+        let kind = if self.error.is_empty() { "proxy_request" } else { "proxy_connection_error" };
+        self.time.or(self.logged).map(|t| Event::new(t, kind, message)).into_iter()
     }
 }
 
@@ -139,6 +147,31 @@ fn haproxy_message<'a>(input: &Input, message: &'a str) -> Option<Haproxy<'a>> {
     };
     let time = input.local_time(wall, nanos, precision);
     let (frontend, rest) = rest.split_once(' ')?;
+    // `frontend/listener: SSL handshake failure`: the connection ended before any request.
+    if let Some(listener) = frontend.strip_suffix(':') {
+        return Some(Haproxy {
+            time: Some(time),
+            logged: None,
+            log_host: "",
+            mode: "connection-error",
+            client_ip,
+            client_port: port.parse().ok(),
+            frontend: listener.split('/').next().unwrap_or(listener),
+            backend: "",
+            server: "",
+            t_request: None,
+            t_queue: None,
+            t_connect: None,
+            t_response: None,
+            t_total: None,
+            status: None,
+            bytes: None,
+            termination_state: "",
+            method: "",
+            request: "",
+            error: rest.trim(),
+        });
+    }
     let (backend_server, rest) = rest.split_once(' ')?;
     let (backend, server) = backend_server.split_once('/').unwrap_or((backend_server, ""));
     let (timers, rest) = rest.split_once(' ')?;
@@ -163,6 +196,7 @@ fn haproxy_message<'a>(input: &Input, message: &'a str) -> Option<Haproxy<'a>> {
         termination_state: "",
         method: "",
         request: "",
+        error: "",
     };
     match timer.len() {
         5 => {
@@ -380,6 +414,30 @@ mod tests {
 
     /// Fixture: real HAProxy 2.6 through rsyslog, driven by curl: 10 requests (7 on the HTTP frontend
     /// with 2 servers, 1 answered 503 by a dead backend after the connect timer, 2 on the TCP frontend).
+    /// Lines HAProxy writes for a connection that never became a request, in the format of
+    /// its documentation ("Error log format").
+    #[test]
+    fn haproxy_connection_errors() {
+        let data = b"Dec  4 20:00:01 lb01 haproxy[812]: 203.0.113.9:51234 [04/Dec/2026:20:00:01.120] https-in/1: SSL handshake failure
+Dec  4 20:00:02 lb01 haproxy[812]: 203.0.113.9:51240 [04/Dec/2026:20:00:02.005] https-in/1: Connection closed during SSL handshake
+Dec  4 20:00:03 lb01 haproxy[812]: Proxy https-in started.
+";
+        let out = run(&HAPROXY, "var/log/haproxy.log", data, 0);
+        clean(&out);
+        let lines = records(&out);
+        assert_eq!(lines.len(), 2, "{out}");
+        assert!(
+            lines[0].contains("\"mode\":\"connection-error\"") && lines[0].contains("\"frontend\":\"https-in\""),
+            "{out}"
+        );
+        assert!(
+            lines[0].contains("\"client_ip\":\"203.0.113.9\"")
+                && lines[0].contains("\"error\":\"SSL handshake failure\""),
+            "{out}"
+        );
+        assert!(lines[1].contains("\"error\":\"Connection closed during SSL handshake\""), "{out}");
+    }
+
     #[test]
     fn haproxy_http_and_tcp_lines() {
         let data = fixture("svclogs/haproxy/haproxy.log");

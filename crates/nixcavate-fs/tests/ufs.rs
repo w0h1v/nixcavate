@@ -918,6 +918,7 @@ fn boundary_values_exhaustive() {
 
 /// Walk and read speed on a large image: `NIXCAVATE_UFS_BENCH=/path/fs.img cargo test --release
 /// -p nixcavate-fs --test ufs -- --ignored walk_speed --nocapture` (a bare UFS image).
+#[cfg(unix)]
 #[test]
 #[ignore]
 fn walk_speed() {

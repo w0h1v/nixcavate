@@ -7,7 +7,33 @@ field names, file layout, manifest schema, exit codes.
 
 First version.
 
-- Commands: `auto-parse`, `parse`, `super-timeline`, `persistence-hunter`, `list`.
+- Commands: `analyze`, `auto-parse`, `parse`, `super-timeline`, `persistence-hunter`, `coverage`,
+  `list`.
+- New command `analyze`: parses the evidence, runs every detector, and writes `findings.jsonl`,
+  `suspicious-files.jsonl`, `artifact-hashes.csv`, `timeline.jsonl`, `coverage.json` and
+  `summary.md` ([docs/ANALYZE.md](docs/ANALYZE.md)). Detectors: commands in every artifact that
+  holds a command line, the persistence checks, joins of what root runs to the owner and mode of
+  the file, per-client counts of web and proxy requests, triage of files in temporary and home
+  directories, credential material (described, never copied), rules in nixcavate's format and a
+  subset of Sigma, IOC lists, and YARA-X with the `yara` cargo feature. Host folders may not be
+  named after these files.
+- New command `coverage`: writes `coverage.json`, the state of every artifact of every host
+  (`not_collected`, `collected_empty`, `collected_unsupported`, `failed`, `parsed_with_warnings`,
+  `parsed`), its place against a period, and the gaps.
+- Host zone: new option `--timezone ZONE`; a zone the evidence names is resolved in the IANA
+  database built into nixcavate when `--zoneinfo` does not hold it (before, a named zone was
+  read as UTC on a machine without `/usr/share/zoneinfo`, such as Windows); more places are read
+  for the name (`/etc/sysconfig/clock`, `/etc/conf.d/clock`, a collected `timedatectl`).
+  `manifest.json` hosts gain `timezone_name`, `timezone_source` and `timezone_confidence`, and
+  tasks gain `zone_events` (the events whose time was read with the host zone). An
+  assumed zone is a warning in the summary, and `super-timeline` refuses to merge several hosts
+  when the zone of one was assumed and that host has such events, unless `--accept-assumed-zone`
+  is given.
+- `auto-parse` and `analyze`: new option `--profile`, which adds an application's paths to
+  artifacts (built-in `teamforge` and `jboss`, or a YAML file).
+- `haproxy-log`: new field `error`, and records with `mode` `connection-error` for connections
+  that ended before a request (`SSL handshake failure`), with the timeline event
+  `proxy_connection_error`. These lines were counted as unparsed before.
 - Inputs: directories, `.tar`, `.tar.gz`, `.tar.bz2`, `.tar.zst`, `.tar.xz`, `.zip`, raw and E01 disk
   images (ext4, XFS, APFS, Btrfs, ZFS).
 - Disk images: UFS1 and UFS2 (FreeBSD, NetBSD and OpenBSD FFS, Solaris UFS, either byte order), and

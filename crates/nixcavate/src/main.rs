@@ -1,14 +1,25 @@
 //! nixcavate: a fast forensic artifact parser for Linux and macOS collections.
 
+mod analyze;
 mod auto_parse;
+mod coverage;
+mod detect;
 mod exec;
+mod findings;
 mod hunt;
 mod hunt_checks;
 mod list;
 mod plan;
+mod profile;
 mod report;
+mod rules;
+mod schema;
+mod secrets;
 mod sigma;
+mod threat;
 mod timeline;
+mod triage;
+mod yara;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use nixcavate_core::Format;
@@ -35,6 +46,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Parse the evidence, run every detector, and write findings, a timeline, file triage,
+    /// coverage and a summary (records are always written as JSON Lines)
+    Analyze(analyze::AnalyzeArgs),
     /// Find each host in the evidence, run every parser, write per-host results and manifest.json
     AutoParse(AutoParseArgs),
     /// Run one parser on one file (-f) or on every match in a directory or archive (-d)
@@ -43,6 +57,8 @@ enum Command {
     SuperTimeline(timeline::TimelineArgs),
     /// Run persistence checks mapped to ATT&CK, with a YAML allow/block profile
     PersistenceHunter(hunt::HuntArgs),
+    /// Say what a parsed run covers and what it cannot speak for (zone, gaps, unread inputs)
+    Coverage(coverage::CoverageArgs),
     /// Show every artifact, its OS, its category and the paths it reads
     List(list::ListArgs),
 }
@@ -86,9 +102,34 @@ struct Common {
     /// (a guard against decompression bombs); 0 for no limit
     #[arg(long, value_name = "RATIO", default_value_t = nixcavate_source::DEFAULT_EXPANSION_LIMIT)]
     max_expansion: u64,
-    /// Zone database used when the evidence names the host zone but lacks its data
+    /// Zone database used when the evidence names the host zone but lacks its data; looked in
+    /// before the IANA database built into nixcavate
     #[arg(long, value_name = "DIR", default_value = "/usr/share/zoneinfo")]
     zoneinfo: PathBuf,
+    /// The zone every host is in, whatever the evidence says: an IANA name (America/Chicago) or
+    /// a POSIX TZ string (CST6CDT). Use it when the evidence does not say, or says it wrongly
+    #[arg(long, value_name = "ZONE")]
+    timezone: Option<String>,
+}
+
+impl Common {
+    /// How host zones are decided for this run. An unknown `--timezone` is an error, not a
+    /// silent fall back to UTC.
+    fn zones(&self) -> Result<nixcavate_source::ZoneOptions<'_>, String> {
+        let zones = nixcavate_source::ZoneOptions {
+            zoneinfo: self.zoneinfo.is_dir().then_some(self.zoneinfo.as_path()),
+            forced: self.timezone.as_deref(),
+            embedded: true,
+        };
+        if let Some(name) = &self.timezone {
+            if nixcavate_source::resolve_zone(name, &zones).is_none() {
+                return Err(format!(
+                    "--timezone {name}: not an IANA zone name (America/Chicago) or a POSIX TZ string (CST6CDT)"
+                ));
+            }
+        }
+        Ok(zones)
+    }
 }
 
 #[derive(Args)]
@@ -108,6 +149,10 @@ struct AutoParseArgs {
     /// Skip these artifacts
     #[arg(long, value_delimiter = ',', value_name = "IDS")]
     skip: Vec<String>,
+    /// Add an application's paths to the artifacts: a built-in profile (teamforge, jboss) or a
+    /// YAML file with `artifact_paths` (repeatable)
+    #[arg(long, value_name = "NAME|FILE")]
+    profile: Vec<String>,
     #[command(flatten)]
     common: Common,
 }
@@ -139,12 +184,22 @@ fn main() -> ExitCode {
                 output: args.output,
                 only: args.only,
                 skip: args.skip,
+                extra_paths: match profile::load(&args.profile) {
+                    Ok(paths) => paths,
+                    Err(e) => {
+                        eprintln!("nixcavate: {e}");
+                        return ExitCode::from(EXIT_USAGE);
+                    }
+                },
+                retain: None,
                 common: args.common,
             })
         }
+        Command::Analyze(args) => analyze::run(args),
         Command::Parse(args) => auto_parse::run_parse(args),
         Command::SuperTimeline(args) => timeline::run(&args),
         Command::PersistenceHunter(args) => hunt::run(args),
+        Command::Coverage(args) => coverage::run(&args),
         Command::List(args) => list::run(&args),
     };
     match result {

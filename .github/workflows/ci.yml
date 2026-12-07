@@ -55,20 +55,6 @@ jobs:
           name: nixcavate-x86_64-linux-musl
           path: target/x86_64-unknown-linux-musl/release/nixcavate
 
-  # A short budget per target on every change; run longer before a release (fuzz/run.sh 600).
-  fuzz:
-    runs-on: ubuntu-latest
-    env:
-      RUSTFLAGS: ""
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@nightly
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: fuzz
-      - run: cargo install cargo-fuzz --locked
-      - run: fuzz/run.sh 30
-
   # Fails when the synthetic corpus parses more than 15% slower than the stored baseline, or
   # when its record counts change (bench/README.md).
   bench:

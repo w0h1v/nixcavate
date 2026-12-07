@@ -209,6 +209,7 @@ fn a_descriptor_with_several_extents_is_one_disk() {
     assert_same("multi", &*disk.reader, &raw);
 }
 
+#[cfg(unix)]
 #[test]
 fn vmdk_extent_names_are_confined_to_the_descriptor_directory() {
     let dir = Dir::new("vmdk-names");
@@ -897,6 +898,7 @@ fn concurrent_reads_of_compressed_disks_agree() {
 /// original, byte for byte; prints the sequential read speed. Run in release mode:
 /// `NIXCAVATE_VDISK=<disk> [NIXCAVATE_VDISK_RAW=<raw>] [NIXCAVATE_VDISK_DUMP=<file>]
 ///  cargo test --release -p nixcavate-source corpus_disk -- --ignored --nocapture`
+#[cfg(unix)]
 #[test]
 #[ignore = "needs corpus files, named by environment variables"]
 fn corpus_disk_is_read_whole() {

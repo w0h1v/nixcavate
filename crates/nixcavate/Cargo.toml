@@ -20,6 +20,10 @@ serde_json.workspace = true
 mimalloc.workspace = true
 serde-saphyr.workspace = true
 memchr.workspace = true
+regex.workspace = true
+aho-corasick.workspace = true
+yara-x = { workspace = true, optional = true }
+sha2.workspace = true
 
 [dev-dependencies]
 tar.workspace = true
@@ -27,3 +31,7 @@ zip.workspace = true
 flate2.workspace = true
 zstd.workspace = true
 bzip2.workspace = true
+
+[features]
+# YARA scanning of triaged files in `analyze` (`--yara-rules`).
+yara = ["dep:yara-x"]

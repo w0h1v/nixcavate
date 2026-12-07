@@ -235,6 +235,7 @@ fn a_folder_of_collections_is_several_hosts_and_one_timeline() {
     assert_eq!(parsed[0]["basis"], "recorded");
 }
 
+#[cfg(unix)]
 #[test]
 fn exit_codes_distinguish_usage_errors_from_failed_tasks() {
     let scratch = Scratch::new("exit");
@@ -311,6 +312,7 @@ fn list_names_every_artifact() {
     assert_eq!((passwd["category"].as_str(), passwd["os"][0].as_str()), (Some("Accounts"), Some("linux")));
 }
 
+#[cfg(unix)]
 #[test]
 fn symlinks_are_never_followed_out_of_the_evidence() {
     let scratch = Scratch::new("links");
@@ -521,6 +523,7 @@ fn disk_images_are_parsed_like_collections() {
 
 /// Regressions from the adversarial review of the foundation: names, links and escapes that
 /// come from the evidence must not collide, leave the evidence, or reach the terminal raw.
+#[cfg(unix)]
 #[test]
 fn hostile_names_and_links_are_contained() {
     let scratch = Scratch::new("hostile");
@@ -874,4 +877,56 @@ fn an_extracted_host_does_not_open_the_archives_inside_it() {
     assert!(run.status.success(), "{}", text(&run.stderr));
     let hosts = manifest(&out)["hosts"].clone();
     assert_eq!(hosts.as_array().unwrap().len(), 1, "{hosts}");
+}
+
+/// Two hosts whose zone nothing in the evidence says, each with a syslog line (a time with
+/// no zone): merging them would order their events by a guess, so it has to be asked for.
+#[test]
+fn hosts_with_an_assumed_zone_are_not_merged_silently() {
+    let scratch = Scratch::new("assumed-zone");
+    fs::create_dir_all(scratch.path("case")).unwrap();
+    for host in ["alpha", "beta"] {
+        let mut files = collection(host, 1_700_000_500);
+        files.push((
+            format!("uac-{host}/[root]/var/log/auth.log"),
+            format!("Nov 14 22:20:00 {host} sshd[9]: Accepted password for alice from 203.0.113.9 port 4022 ssh2\n")
+                .into_bytes(),
+        ));
+        write_tar_gz(&scratch.path(&format!("case/{host}.tar.gz")), &files);
+    }
+    let out = scratch.path("out");
+    let run = nixcavate(&["auto-parse", "-d", scratch.path("case").to_str().unwrap(), "-o", out.to_str().unwrap()]);
+    assert!(run.status.success(), "{}", text(&run.stderr));
+    assert!(
+        text(&run.stdout).contains("WARNING"),
+        "an assumed zone is a warning in the summary: {}",
+        text(&run.stdout)
+    );
+    let m = manifest(&out);
+    assert_eq!(m["hosts"][0]["timezone_source"], "assumed");
+    assert!(m["tasks"].as_array().unwrap().iter().any(|t| t["artifact"] == "auth-log" && t["zone_events"] == 1));
+
+    let refused = nixcavate(&["super-timeline", "-d", out.to_str().unwrap()]);
+    assert_eq!(refused.status.code(), Some(2));
+    assert!(text(&refused.stderr).contains("--accept-assumed-zone"), "{}", text(&refused.stderr));
+    assert!(!out.join("timeline.csv").exists());
+    let accepted = nixcavate(&["super-timeline", "-d", out.to_str().unwrap(), "--accept-assumed-zone"]);
+    assert!(accepted.status.success(), "{}", text(&accepted.stderr));
+
+    // Saying the zone settles it: 22:20 in New York on 14 November is 03:20 UTC the next day.
+    let out = scratch.path("out-zone");
+    let run = nixcavate(&[
+        "auto-parse",
+        "-d",
+        scratch.path("case").to_str().unwrap(),
+        "-o",
+        out.to_str().unwrap(),
+        "--timezone",
+        "America/New_York",
+    ]);
+    assert!(run.status.success(), "{}", text(&run.stderr));
+    assert_eq!(manifest(&out)["hosts"][0]["timezone_source"], "analyst");
+    let timeline = nixcavate(&["super-timeline", "-d", out.to_str().unwrap()]);
+    assert!(timeline.status.success(), "{}", text(&timeline.stderr));
+    assert!(fs::read_to_string(out.join("timeline.csv")).unwrap().contains("-11-15T03:20:00Z"));
 }

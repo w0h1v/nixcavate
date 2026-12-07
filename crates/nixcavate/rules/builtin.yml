@@ -1,0 +1,118 @@
+# The detection rules built into nixcavate, in its own rule format (docs/ANALYZE.md).
+# Each one is a single-record test that needs no code. Detections that need to read a command
+# as a shell would, or to join two artifacts, are in `threat.rs` and `joins.rs` instead.
+rules:
+  - id: setuid-file-in-temporary-directory
+    title: Setuid or setgid file in a temporary directory
+    artifact: bodyfile
+    severity: critical
+    confidence: high
+    attack: T1548.001
+    tactic: Privilege Escalation
+    category: privilege-modification
+    any:
+      - {suid: true, path_startswith: [/tmp/, /var/tmp/, /dev/shm/, /run/user/]}
+      - {sgid: true, path_startswith: [/tmp/, /var/tmp/, /dev/shm/, /run/user/], mode_startswith: '-'}
+    validation: Hash the file and find what created it; a setuid shell copy here gives root to whoever runs it
+
+  - id: world-writable-scheduled-file
+    title: World-writable file in a scheduler or service directory
+    artifact: bodyfile
+    severity: high
+    confidence: high
+    attack: T1053.003
+    tactic: Persistence
+    category: privilege-modification
+    match:
+      world_writable: true
+      mode_startswith: '-'
+      path_startswith: [/etc/cron, /var/spool/cron, /etc/systemd/system/, /etc/init.d/, /etc/rc.d/, /etc/profile.d/]
+    validation: Anyone on the host can change what root runs here; read the file and compare it with its package
+
+  - id: audit-exec-from-temporary-directory
+    title: Program executed from a temporary directory (audit)
+    artifact: audit-log
+    severity: high
+    confidence: medium
+    attack: T1059
+    tactic: Execution
+    category: download-execute
+    match:
+      process.executable|startswith: [/tmp/, /var/tmp/, /dev/shm/, /run/user/]
+    validation: Find the file in suspicious-files or the bodyfile, hash it, and follow the process in the audit records
+
+  - id: listening-on-common-backdoor-port
+    title: Socket listening on a port common to backdoors
+    artifact: live-network
+    severity: medium
+    confidence: low
+    attack: T1571
+    tactic: Command and Control
+    category: download-execute
+    match:
+      state: LISTEN
+      local_port: [1337, 4444, 4445, 5555, 6666, 9001, 31337]
+    validation: Find the process that owns the socket in the process listing and the open-files listing
+
+  - id: web-request-path-traversal-or-command
+    title: Web request with path traversal or a command parameter
+    artifact: [web-access-log, haproxy-log, modsec-audit-log]
+    severity: medium
+    confidence: low
+    attack: T1190
+    tactic: Initial Access
+    category: discovery
+    match:
+      url.original|contains: ['../../', '%2e%2e%2f', '/etc/passwd', 'cmd=', 'exec=', '/bin/sh', '/bin/bash', 'wget+http', 'curl+http']
+    validation: Check the response status and size for the request, and what the application logged at that time
+
+  - id: web-request-serialized-object-endpoint
+    title: Web request to a deserialization or remote-invocation endpoint
+    artifact: [web-access-log, haproxy-log, modsec-audit-log]
+    severity: medium
+    confidence: low
+    attack: T1190
+    tactic: Initial Access
+    category: discovery
+    match:
+      url.original|contains: ['/invoker/', 'jmxinvokerservlet', 'ejbinvokerservlet', '/cfide/', '.cfc', 'wddx', '/flex2gateway', '/jmx-console', '/web-console', '/wls-wsat/', '/_async/']
+    validation: These endpoints take serialized objects; look for a new file, process or outbound connection of the application server at that time
+
+  - id: attack-tool-in-process-accounting
+    title: Attack or scanning tool in process accounting
+    artifact: pacct
+    severity: medium
+    confidence: low
+    attack: T1046
+    tactic: Discovery
+    category: discovery
+    match:
+      command: [nmap, masscan, zmap, hydra, medusa, john, hashcat, kerbrute, ncat, socat, chisel, ligolo, sshuttle, proxychains, proxychains4]
+    validation: Process accounting keeps only the program name; find the full command in a shell history, sudo log or audit record of the same time
+
+  - id: ssh-key-with-forced-command-or-no-restriction-for-root
+    title: Root authorized key whose comment names another host or account
+    artifact: authorized-keys
+    severity: low
+    confidence: low
+    attack: T1098.004
+    tactic: Persistence
+    category: privilege-modification
+    match:
+      user: root
+      comment|contains: '@'
+    not:
+      comment|contains: ['root@', 'ansible', 'backup']
+    validation: Confirm with the host's owner that the key belongs to an administrator; match its fingerprint against sshd log lines
+
+  - id: process-listing-deleted-or-memory-executable
+    title: Running process whose program was deleted or lives in memory
+    artifact: live-processes
+    severity: high
+    confidence: medium
+    attack: T1055
+    tactic: Defense Evasion
+    category: download-execute
+    match:
+      command|contains: ['(deleted)', 'memfd:', '/dev/shm/', '/proc/self/fd/']
+    validation: Recover the program from /proc/<pid>/exe if the host is still running; find the process's sockets and open files

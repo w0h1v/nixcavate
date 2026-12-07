@@ -3,8 +3,11 @@
 use crate::{Entry, Store};
 use std::fs;
 use std::io;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
+#[cfg(windows)]
+use std::time::UNIX_EPOCH;
 
 pub(crate) fn walk(root: &Path) -> io::Result<Vec<Entry>> {
     let mut entries = Vec::new();
@@ -55,14 +58,19 @@ pub(crate) fn file_entry(path: &Path, logical: String) -> io::Result<Entry> {
 }
 
 fn entry_from(meta: &fs::Metadata, path: String, store: Store) -> Entry {
-    Entry {
-        path,
-        size: meta.len(),
-        mtime: meta.mtime(),
-        mode: meta.mode(),
-        uid: meta.uid(),
-        gid: meta.gid(),
-        link: None,
-        store,
-    }
+    #[cfg(unix)]
+    let (mtime, mode, uid, gid) = (meta.mtime(), meta.mode(), meta.uid(), meta.gid());
+
+    // Windows has no POSIX mode, uid or gid. Leave those fields unknown instead of inventing
+    // permissions that could produce false persistence findings, but retain the file's mtime.
+    #[cfg(windows)]
+    let (mtime, mode, uid, gid) = {
+        let mtime = meta.modified().map_or(0, |time| match time.duration_since(UNIX_EPOCH) {
+            Ok(duration) => i64::try_from(duration.as_secs()).unwrap_or(i64::MAX),
+            Err(error) => -i64::try_from(error.duration().as_secs()).unwrap_or(i64::MAX),
+        });
+        (mtime, 0, 0, 0)
+    };
+
+    Entry { path, size: meta.len(), mtime, mode, uid, gid, link: None, store }
 }

@@ -47,6 +47,8 @@ pub enum Target {
 pub struct Summary {
     pub records: u64,
     pub events: u64,
+    /// The events whose time was read with the host's zone, because the source has none.
+    pub zone_events: u64,
     /// The earliest and latest event times, so a partly parsed input shows what it covers.
     pub first_event: Option<Timestamp>,
     pub last_event: Option<Timestamp>,
@@ -201,6 +203,9 @@ impl Sink {
                     level: "",
                 });
                 self.event_count += 1;
+                if matches!(event.ts.basis, crate::Basis::AssumedZone | crate::Basis::InferredYearAssumedZone) {
+                    self.summary.zone_events += 1;
+                }
                 let (first, last) = (&mut self.summary.first_event, &mut self.summary.last_event);
                 if first.is_none_or(|t| event.ts.utc < t.utc) {
                     *first = Some(event.ts);

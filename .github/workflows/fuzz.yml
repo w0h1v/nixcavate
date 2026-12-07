@@ -1,0 +1,33 @@
+name: fuzz
+
+# Every fuzz target for a short budget each, once a night and on request, not on every change:
+# 71 targets at 30 s take about 40 minutes whatever the change is. Run longer before a release
+# (the `seconds` input here, or `fuzz/run.sh 600`).
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: Seconds per fuzz target
+        default: "30"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    env:
+      SECONDS_PER_TARGET: ${{ inputs.seconds || '30' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - run: cargo install cargo-fuzz --locked
+      - run: fuzz/run.sh "$SECONDS_PER_TARGET"

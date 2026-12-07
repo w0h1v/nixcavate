@@ -10,8 +10,9 @@ mod archive;
 mod dir;
 mod image;
 
+pub use archive::Retention;
 pub use glob::Pattern;
-pub use host::{discover, Host, Os};
+pub use host::{discover, discover_with, resolve_zone, Host, Os, ZoneConfidence, ZoneInfo, ZoneOptions, ZoneSource};
 #[doc(hidden)]
 pub use image::fuzz_raid;
 pub use tz::Tz;
@@ -153,6 +154,18 @@ impl Source {
     /// this one pass: `keep` decides which (by path), small ones stay in memory and large
     /// ones are spooled to `scratch`. Other source kinds ignore both arguments.
     pub fn open(path: &Path, keep: &dyn Fn(&str) -> bool, scratch: &Path) -> io::Result<Source> {
+        Source::open_retaining(path, keep, None, scratch)
+    }
+
+    /// [`Source::open`], also keeping from a compressed tar the bounded selection of files
+    /// that `retention` describes, for file triage. Other source kinds can read any file
+    /// later, so they keep nothing extra.
+    pub fn open_retaining(
+        path: &Path,
+        keep: &dyn Fn(&str) -> bool,
+        retention: Option<&Retention>,
+        scratch: &Path,
+    ) -> io::Result<Source> {
         let (mut image, mut warnings) = (None, Vec::new());
         let (mut entries, map) = if path.is_dir() {
             (dir::walk(path)?, None)
@@ -165,7 +178,7 @@ impl Source {
             let keep = |path: &str| {
                 keep(path) || archive::catscale_archive(path).is_some() || archive::wrapped_uac(path).is_some()
             };
-            let listing = archive::open(path, &keep, scratch)?;
+            let listing = archive::open(path, &keep, retention, scratch)?;
             warnings = listing.warnings;
             (listing.entries, listing.map)
         };
@@ -183,7 +196,7 @@ impl Source {
         warnings.append(&mut source.warnings);
         source.warnings = warnings;
         // In a folder, an archive is a source of its own (the caller opens it).
-        source.expand_nested(keep, !path.is_dir());
+        source.expand_nested(keep, retention, !path.is_dir());
         Ok(source)
     }
 
@@ -191,7 +204,7 @@ impl Source {
     /// a CatScale collection's inner archives, as one host root `<output folder>/<host>/[root]`
     /// (a path that several of them hold is kept once), and, with `wrapped`, a UAC collection
     /// inside another archive.
-    fn expand_nested(&mut self, keep: &dyn Fn(&str) -> bool, wrapped: bool) {
+    fn expand_nested(&mut self, keep: &dyn Fn(&str) -> bool, retention: Option<&Retention>, wrapped: bool) {
         // The CatScale archive of home directories does not name the host: the others do.
         let mut hosts = self.entries.iter().filter_map(|e| archive::catscale_archive(&e.path)).map(|(_, host)| host);
         let host = hosts.find(|h| !h.is_empty()).unwrap_or("catscale").to_string();
@@ -206,7 +219,9 @@ impl Source {
             let entry = &self.entries[*i];
             let scratch = self.scratch.join(format!("nested-{nth}"));
             let mut warnings = Vec::new();
-            let listed = self.read(entry).and_then(|data| archive::nested_tar_gz(&data, keep, &scratch, &mut warnings));
+            let listed = self
+                .read(entry)
+                .and_then(|data| archive::nested_tar_gz(&data, keep, retention, &scratch, &mut warnings));
             match listed {
                 Ok(found) => added.extend(found.into_iter().map(|mut e| {
                     e.path = format!("{root}/{}", e.path);
@@ -374,6 +389,12 @@ impl Entry {
             link: None,
             store: Store::Memory(bytes),
         }
+    }
+
+    /// True when the entry's bytes can be read: false for a file a compressed tar streamed
+    /// past without keeping, and for an encrypted or unsupported zip member.
+    pub fn readable(&self) -> bool {
+        !matches!(self.store, Store::Dropped)
     }
 
     /// The file name: the last path segment.

@@ -31,3 +31,10 @@ rustc-ice-*.txt
 /bench/corpus
 *.snap.new
 .DS_Store
+
+# Case data and local run output: never commit
+/case-output/
+/windows-smoke-evidence/
+/windows-smoke-output/
+/dist/
+/analysis/

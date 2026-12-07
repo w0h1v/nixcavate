@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use nixcavate_fs::ext4::{self, Ext4};
-use nixcavate_fs::{read_all, Bytes, Kind, Node, ReadAt, Volume};
+use nixcavate_fs::{read_all, Bytes, Kind, Node, Volume};
 use sha2::{Digest, Sha256};
 
 fn fixture(file: &str) -> Vec<u8> {
@@ -339,9 +339,11 @@ fn damaged_ext4_metabg() {
 
 /// Walk speed on a large image: `NIXCAVATE_EXT4_BENCH=/path/bench.img cargo test --release
 /// -p nixcavate-fs --test ext4 -- --ignored --nocapture` (image from `build.sh bench DIR`).
+#[cfg(unix)]
 #[test]
 #[ignore]
 fn walk_speed() {
+    use nixcavate_fs::ReadAt;
     use std::os::unix::fs::FileExt;
     struct File(std::fs::File, u64);
     impl ReadAt for File {

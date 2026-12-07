@@ -596,6 +596,23 @@ VMDK matched `qemu-img dd` on 20 random 1 MiB ranges, and a 32 GiB fixed VHD par
   of hundreds of gigabytes with a few blocks written; the written data is still bounded by
   2 GiB.
 
+## `analyze`
+
+What the detectors of `analyze` were checked against, and what they do not do.
+
+| Part | Checked | Not done |
+|---|---|---|
+| Whole command | A synthetic collection built in `crates/nixcavate/tests/analyze.rs` (Java code in `/tmp`, a destructive deletion in a history, a root cron job running a 0777 script, 300 proxy requests from one address all answered 503, a host in America/Chicago, a roasting result with one AES ticket and 95 errors, a Group Policy password, logs that begin after the period), as a `.tar.gz` | Not yet run on a real case: expect false positives and missed cases until it has been |
+| Command classifier | Unit tests of each check with commands that must and must not match | It reads a command line, not what ran: an alias, a script's content and a renamed tool are not seen. Process accounting has only the program name and is left to a built-in rule |
+| Execution joins | Unit tests with a file listing and with collected copies | Owner and mode from a collected copy are those of the copy: a collection made by an unprivileged account, or a zip, does not keep them. Symbolic links are not followed. `at` jobs are not joined (the record does not say whose they are) |
+| File triage | Unit tests | A file's kind is read from its first bytes and its name. `capabilities` are strings found in the file, not behaviour. Files over the budgets are listed, not read. In a compressed tar the first files to go by use the budget, whatever they are |
+| Credential material | Unit tests on synthetic files in the formats of hashcat, John, Impacket, LDIF, `ldapdomaindump`, Group Policy Preferences, PEM, JCEKS, JKS and Elytron configuration, each proving the secret is in no output | Stores are recognized, not opened: nothing says what is in a keystore. Elytron and vault configuration is read for its definitions and passwords only. Only the first 16 MiB of a file is searched |
+| Redaction | Unit tests of each pattern | It is pattern matching on command lines and `key=value` text: a secret in a form no pattern knows stays in a finding's `evidence`. The parsed records and the timeline are never redacted |
+| Rules and Sigma | Unit tests of every operator, of the condition grammar, and of each kind of rejected rule | A subset of Sigma (see [ANALYZE.md](ANALYZE.md)): no aggregation, correlation, time windows, or modifiers outside the list. Not run against the public Sigma rule set |
+| YARA | One synthetic test with the `yara` feature on (a rule that matches, a rule file that does not compile, `--strict-rules`), run on Windows | Not run on real rule sets or real samples. The feature is off by default and is not built in CI; it adds about 115 packages (a WebAssembly runtime among them) |
+| Web aggregates | Unit tests | Counted per client address of one log on one host; a client behind a proxy or NAT is one address. At most 200,000 clients per log are tracked |
+| Path profiles | Unit tests of loading; the built-in `teamforge` and `jboss` paths are the products' documented defaults and were not checked against an install | Discovery of paths from an application's own configuration is not done: a profile lists them |
+
 ## Performance targets not met
 
 See [PERFORMANCE.md](PERFORMANCE.md). In short: the timeline target is met; five text parsers

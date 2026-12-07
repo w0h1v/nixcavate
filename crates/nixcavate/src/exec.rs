@@ -73,6 +73,7 @@ fn run_task(task: &Task, settings: &Settings) -> TaskEntry {
         records: summary.records,
         records_per_sec: (summary.records as f64 / elapsed.as_secs_f64().max(1e-6)) as u64,
         events: summary.events,
+        zone_events: summary.zone_events,
         first_event: summary.first_event.map(|t| t.to_rfc3339()),
         last_event: summary.last_event.map(|t| t.to_rfc3339()),
         input_modified: (task.entry.mtime > 0)
