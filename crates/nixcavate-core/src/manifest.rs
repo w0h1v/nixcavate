@@ -30,8 +30,28 @@ pub struct HostEntry {
     pub root: String,
     /// How local times were converted, e.g. `Europe/Berlin (etc/localtime)` or `UTC (assumed)`.
     pub timezone: String,
+    /// The zone's name (`America/Chicago`); `UTC` when assumed; empty when the evidence holds
+    /// zone data without naming it.
+    #[serde(default)]
+    pub timezone_name: String,
+    /// `analyst`, `evidence_zone_data`, `evidence_zone_name`, `evidence_posix_tz` or `assumed`.
+    #[serde(default)]
+    pub timezone_source: String,
+    /// `high`, `medium` or `low`. `low` means UTC was assumed: every time that the source wrote
+    /// without a zone may be off by the host's real offset.
+    #[serde(default)]
+    pub timezone_confidence: String,
     /// Output directory, relative to the manifest.
     pub output_dir: String,
+}
+
+impl HostEntry {
+    /// True when the host zone was not found and UTC was assumed. A manifest written before
+    /// the zone fields existed says so only in its description.
+    pub fn zone_assumed(&self) -> bool {
+        self.timezone_source == "assumed"
+            || (self.timezone_source.is_empty() && self.timezone.starts_with("UTC (assumed"))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,6 +78,10 @@ pub struct TaskEntry {
     pub records: u64,
     pub records_per_sec: u64,
     pub events: u64,
+    /// How many of the events have a time read with the host's zone, because the source
+    /// records none (syslog, shell history): the events a wrong zone would move.
+    #[serde(default)]
+    pub zone_events: u64,
     /// The earliest and latest timeline event this task produced (RFC 3339). For a task that
     /// failed part-way, this is the span that was parsed.
     #[serde(default)]

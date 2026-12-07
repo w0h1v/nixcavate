@@ -17,6 +17,8 @@
 //! change and creation times in nanoseconds (0 when absent). Lines starting with `!` are walk
 //! warnings and read errors.
 
+#![cfg(unix)]
+
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{self, Read};

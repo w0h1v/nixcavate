@@ -2,12 +2,13 @@
 
 use crate::exec::{execute, Settings};
 use crate::plan::{keep_patterns, plan, Task};
+use crate::profile::ExtraPath;
 use crate::report::printable;
 use crate::{report, Common, ParseArgs, EXIT_OK, EXIT_PARTIAL};
 use nixcavate_artifacts::Artifact;
 use nixcavate_core::manifest::{HostEntry, Manifest, Status, MANIFEST_NAME, SCHEMA_VERSION};
 use nixcavate_core::{Basis, Format, Target, Timestamp};
-use nixcavate_source::{discover, Host, Os, Source};
+use nixcavate_source::{discover, discover_with, Host, Os, Retention, Source};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -19,7 +20,23 @@ pub struct Options {
     pub output: PathBuf,
     pub only: Vec<String>,
     pub skip: Vec<String>,
+    /// Path patterns a profile adds to artifacts.
+    pub extra_paths: Vec<ExtraPath>,
+    /// Keep a bounded selection of the files no parser reads (temporary and home directories,
+    /// credential material) from a compressed tar, for file triage: the largest file and the
+    /// most in all, in bytes.
+    pub retain: Option<(u64, u64)>,
     pub common: Common,
+}
+
+/// What a run has in hand once every task has finished, while the evidence is still open.
+pub struct Parsed<'a> {
+    pub manifest: &'a Manifest,
+    pub hosts: &'a [Host<'a>],
+    /// Each host's folder in the output directory; `None` for a host with nothing to parse.
+    pub dirs: &'a [Option<String>],
+    /// Files wanted for triage that a compressed tar did not keep: how many, and their bytes.
+    pub not_retained: (u64, u64),
 }
 
 /// Folder inside each host's output that holds its sorted timeline runs.
@@ -41,20 +58,29 @@ pub fn run(options: &Options) -> Result<u8, String> {
 
 /// Parses the evidence into `options.output` and returns the manifest it wrote there.
 pub fn parse_all(options: &Options) -> Result<Manifest, String> {
+    parse_with(options, &mut |_| Ok(()))
+}
+
+/// [`parse_all`], calling `then` after the manifest is written and before the evidence is
+/// closed, so that it can read files no parser read.
+pub fn parse_with(options: &Options, then: &mut dyn FnMut(&Parsed) -> Result<(), String>) -> Result<Manifest, String> {
     let started = Instant::now();
     let started_at = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
     let common = &options.common;
     let format = Format::from(common.output_type);
     let selected = selection(&options.only, &options.skip)?;
+    let zones = common.zones()?;
     nixcavate_source::set_expansion_limit(common.max_expansion);
     check_separate(&options.evidence, &options.output)?;
     prepare_output(&options.output, common.clobber)?;
     let scratch = options.output.join(".scratch");
 
-    let sources = open_sources(&options.evidence, &options.output, &scratch)?;
-    let zoneinfo = common.zoneinfo.is_dir().then_some(common.zoneinfo.as_path());
-    let hosts: Vec<Host> = sources.iter().flat_map(|source| discover(source, zoneinfo)).collect();
-    let tasks = plan(&hosts, &|a| selected(a));
+    let wanted = |path: &str| crate::triage::place(path).is_some();
+    let retention = options.retain.map(|(file, total)| Retention::new(&wanted, file, total));
+    let opening = Opening { extra: &options.extra_paths, retention: retention.as_ref(), scratch: &scratch };
+    let sources = open_sources(&options.evidence, &options.output, &opening)?;
+    let hosts: Vec<Host> = sources.iter().flat_map(|source| discover_with(source, &zones)).collect();
+    let tasks = plan(&hosts, &|a| selected(a), &options.extra_paths);
 
     // A host of unknown layout with nothing to parse is just a folder that held archives.
     let used: HashSet<usize> = tasks.iter().map(|t| t.host_index).collect();
@@ -83,7 +109,6 @@ pub fn parse_all(options: &Options) -> Result<Manifest, String> {
     };
     let settings = Settings { format, threads, scratch: &scratch, output_root: &options.output, target: &target };
     let mut entries = execute(&tasks, &settings);
-    let _ = fs::remove_dir_all(&scratch);
 
     // Tasks ran largest first; the manifest lists them in a stable order instead.
     entries.sort_by(|a, b| {
@@ -107,6 +132,9 @@ pub fn parse_all(options: &Options) -> Result<Manifest, String> {
                     source: host.source.path.display().to_string(),
                     root: host.root.clone(),
                     timezone: host.tz_description.clone(),
+                    timezone_name: host.zone.name.clone(),
+                    timezone_source: host.zone.source.as_str().to_string(),
+                    timezone_confidence: host.zone.confidence.as_str().to_string(),
                     output_dir: dir.clone()?,
                 })
             })
@@ -116,8 +144,13 @@ pub fn parse_all(options: &Options) -> Result<Manifest, String> {
     fs::create_dir_all(&options.output).map_err(|e| format!("{}: {e}", options.output.display()))?;
     let manifest_path = options.output.join(MANIFEST_NAME);
     let json = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
-    fs::write(&manifest_path, json).map_err(|e| format!("{}: {e}", manifest_path.display()))?;
-    Ok(manifest)
+    let written = fs::write(&manifest_path, json).map_err(|e| format!("{}: {e}", manifest_path.display()));
+    let not_retained = retention.as_ref().map_or((0, 0), Retention::skipped);
+    let after = written.and_then(|()| then(&Parsed { manifest: &manifest, hosts: &hosts, dirs: &dirs, not_retained }));
+    // Files inflated to scratch back the entries `then` reads: remove them only now.
+    drop(tasks);
+    let _ = fs::remove_dir_all(&scratch);
+    after.map(|()| manifest)
 }
 
 /// `parse <artifact>`: one file to a file or stdout, or a filtered `auto-parse` with `-d`.
@@ -131,6 +164,8 @@ pub fn run_parse(args: ParseArgs) -> Result<u8, String> {
             output,
             only: vec![args.artifact],
             skip: vec![],
+            extra_paths: vec![],
+            retain: None,
             common: args.common,
         });
     }
@@ -141,8 +176,10 @@ pub fn run_parse(args: ParseArgs) -> Result<u8, String> {
         }
     }
     nixcavate_source::set_expansion_limit(args.common.max_expansion);
+    let zones = args.common.zones()?;
     let source = Source::single_file(&file).map_err(|e| format!("{}: {e}", file.display()))?;
-    let hosts = discover(&source, None);
+    // One file names no zone: without `--timezone` its local times are read as UTC.
+    let hosts = discover_with(&source, &nixcavate_source::ZoneOptions { zoneinfo: None, embedded: false, ..zones });
     let (host, entry) = (&hosts[0], &source.entries()[0]);
     let task = Task {
         host_index: 0,
@@ -192,6 +229,7 @@ pub fn run_parse(args: ParseArgs) -> Result<u8, String> {
 /// is not predictable and creation fails if it exists, so another local user cannot plant
 /// files or links in it first.
 pub fn private_temp_dir(label: &str) -> std::io::Result<PathBuf> {
+    #[cfg(unix)]
     use std::os::unix::fs::DirBuilderExt;
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
     let mut last = None;
@@ -199,7 +237,13 @@ pub fn private_temp_dir(label: &str) -> std::io::Result<PathBuf> {
         let name =
             format!("{label}-{}-{:08x}", std::process::id(), nanos.wrapping_add(attempt).wrapping_mul(0x9E37_79B9));
         let path = std::env::temp_dir().join(name);
-        match fs::DirBuilder::new().mode(0o700).create(&path) {
+        #[cfg(unix)]
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(not(unix))]
+        let builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        builder.mode(0o700);
+        match builder.create(&path) {
             Ok(()) => return Ok(path),
             Err(e) => last = Some(e),
         }
@@ -280,11 +324,20 @@ fn archives_below(dir: &Path, output: &Path) -> Vec<PathBuf> {
     found
 }
 
+/// How sources are opened: what a profile adds to the files kept, what triage wants kept,
+/// and where inflated files go.
+struct Opening<'a> {
+    extra: &'a [ExtraPath],
+    retention: Option<&'a Retention<'a>>,
+    scratch: &'a Path,
+}
+
 /// Opens each path as a source, listing archives in parallel (decompressing a tar stream is
 /// single-threaded). `first` is the path the user named: it must open; a stray bad archive
 /// beside it is reported and skipped. `index` numbers the scratch folders.
-fn open_all(paths: &[PathBuf], first: Option<&Path>, index: usize, scratch: &Path) -> Result<Vec<Source>, String> {
-    let patterns = keep_patterns();
+fn open_all(paths: &[PathBuf], first: Option<&Path>, index: usize, opening: &Opening) -> Result<Vec<Source>, String> {
+    let (scratch, retention) = (opening.scratch, opening.retention);
+    let patterns = keep_patterns(opening.extra);
     let keep = |path: &str| patterns.iter().any(|p| p.matches_suffix(path));
     let opened: Vec<_> = thread::scope(|scope| {
         let handles: Vec<_> = paths
@@ -292,7 +345,9 @@ fn open_all(paths: &[PathBuf], first: Option<&Path>, index: usize, scratch: &Pat
             .enumerate()
             .map(|(i, path)| {
                 let keep = &keep;
-                scope.spawn(move || Source::open(path, keep, &scratch.join(format!("source-{}", index + i))))
+                scope.spawn(move || {
+                    Source::open_retaining(path, keep, retention, &scratch.join(format!("source-{}", index + i)))
+                })
             })
             .collect();
         handles.into_iter().map(|h| h.join()).collect()
@@ -317,7 +372,7 @@ fn open_all(paths: &[PathBuf], first: Option<&Path>, index: usize, scratch: &Pat
 /// The evidence itself, plus any archives directly inside an evidence directory. A directory
 /// that holds no host (not itself, and none in the archives beside it) is searched further
 /// down for archives and images, so a tool's `<folder>/<run>/<host>-files.zip` is found.
-fn open_sources(evidence: &Path, output: &Path, scratch: &Path) -> Result<Vec<Source>, String> {
+fn open_sources(evidence: &Path, output: &Path, opening: &Opening) -> Result<Vec<Source>, String> {
     let mut paths = vec![evidence.to_path_buf()];
     if evidence.is_dir() {
         let listing = fs::read_dir(evidence).map_err(|e| format!("{}: {e}", evidence.display()))?;
@@ -334,11 +389,11 @@ fn open_sources(evidence: &Path, output: &Path, scratch: &Path) -> Result<Vec<So
         archives.sort();
         paths.extend(archives);
     }
-    let mut sources = open_all(&paths, Some(evidence), 0, scratch)?;
+    let mut sources = open_all(&paths, Some(evidence), 0, opening)?;
     if evidence.is_dir() && !sources.iter().any(|source| discover(source, None).iter().any(|h| h.os != Os::Unknown)) {
         let deeper: Vec<PathBuf> =
             archives_below(evidence, output).into_iter().filter(|p| !paths.contains(p)).collect();
-        sources.extend(open_all(&deeper, None, paths.len(), scratch)?);
+        sources.extend(open_all(&deeper, None, paths.len(), opening)?);
     }
     Ok(sources)
 }
@@ -362,7 +417,17 @@ fn unique_dir(name: &str, taken: &mut HashSet<String>) -> String {
 }
 
 /// Names in the output directory that a host folder must not take.
-const RESERVED_NAMES: [&str; 4] = [MANIFEST_NAME, "timeline.csv", "timeline.json", "timeline.jsonl"];
+const RESERVED_NAMES: [&str; 9] = [
+    MANIFEST_NAME,
+    "timeline.csv",
+    "timeline.json",
+    "timeline.jsonl",
+    crate::analyze::FINDINGS_NAME,
+    crate::analyze::FILES_NAME,
+    crate::analyze::HASHES_NAME,
+    crate::analyze::SUMMARY_NAME,
+    crate::coverage::COVERAGE_NAME,
+];
 
 /// `path` made absolute with symlinks resolved, even when its last parts do not exist yet.
 fn resolved(path: &Path) -> PathBuf {

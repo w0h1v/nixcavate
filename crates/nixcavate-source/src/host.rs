@@ -38,6 +38,91 @@ impl Os {
     }
 }
 
+/// Where a host's zone came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ZoneSource {
+    /// The analyst named it (`--timezone`).
+    Analyst,
+    /// The zone data itself is in the evidence (`etc/localtime`).
+    EvidenceData,
+    /// The evidence names the zone; its rules come from a zone database outside the evidence.
+    EvidenceName,
+    /// A POSIX `TZ` string in the evidence.
+    EvidencePosix,
+    /// Nothing usable was found: UTC is assumed.
+    Assumed,
+}
+
+impl ZoneSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ZoneSource::Analyst => "analyst",
+            ZoneSource::EvidenceData => "evidence_zone_data",
+            ZoneSource::EvidenceName => "evidence_zone_name",
+            ZoneSource::EvidencePosix => "evidence_posix_tz",
+            ZoneSource::Assumed => "assumed",
+        }
+    }
+}
+
+/// How far the conversion of local times can be trusted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ZoneConfidence {
+    /// The zone is the one the host's own configuration or the analyst states.
+    High,
+    /// The zone is named only by a secondary file (`etc/sysconfig/clock`, saved command output).
+    Medium,
+    /// UTC was assumed: every local time may be off by the host's real offset.
+    Low,
+}
+
+impl ZoneConfidence {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ZoneConfidence::High => "high",
+            ZoneConfidence::Medium => "medium",
+            ZoneConfidence::Low => "low",
+        }
+    }
+}
+
+/// The zone a host's local times were converted with, and why it is that one.
+#[derive(Clone, Debug)]
+pub struct ZoneInfo {
+    /// The zone's name (`America/Chicago`), `UTC` when assumed, empty when the evidence holds
+    /// zone data but does not name it.
+    pub name: String,
+    pub source: ZoneSource,
+    pub confidence: ZoneConfidence,
+}
+
+/// How host zones are decided.
+#[derive(Clone, Copy, Default)]
+pub struct ZoneOptions<'a> {
+    /// A zone database on the analyst's machine, used when the evidence names the host zone but
+    /// does not contain its data. Looked in before the embedded database.
+    pub zoneinfo: Option<&'a Path>,
+    /// The zone every host is in, whatever the evidence says: an IANA name or a POSIX `TZ` string.
+    pub forced: Option<&'a str>,
+    /// Use the IANA database built into the program for a zone that is only named.
+    pub embedded: bool,
+}
+
+/// The rules of a zone given by name (an IANA name, looked up in `zoneinfo` and then in the
+/// embedded database) or as a POSIX `TZ` string, and where they came from. `None` when the text
+/// is neither.
+pub fn resolve_zone(spec: &str, options: &ZoneOptions) -> Option<(Tz, String)> {
+    let spec = spec.trim();
+    if is_zone_name(spec) {
+        if let Some(found) = named_zone_data(spec, options) {
+            return Some(found);
+        }
+    }
+    // `UTC`, `EST5EDT`, `CST6CDT,M3.2.0,M11.1.0`: a zone the string itself defines.
+    let posix = if matches!(spec, "UTC" | "GMT" | "Z") { "UTC0" } else { spec };
+    Tz::from_posix(posix).map(|tz| (tz, "a POSIX TZ string".to_string()))
+}
+
 /// One collected host: a root directory inside a source.
 pub struct Host<'s> {
     pub name: String,
@@ -48,6 +133,8 @@ pub struct Host<'s> {
     pub tz: Tz,
     /// How `tz` was chosen, for the manifest.
     pub tz_description: String,
+    /// The same decision as data, for the manifest and the coverage report.
+    pub zone: ZoneInfo,
     pub source: &'s Source,
     range: Range<usize>,
 }
@@ -77,6 +164,10 @@ pub const DISCOVERY_PATHS: &[&str] = &[
     "etc/debian_version",
     "etc/localtime",
     "etc/timezone",
+    "etc/sysconfig/clock",
+    "etc/conf.d/clock",
+    "../live_response/system/timedatectl.txt",
+    "../live_response/system/timedatectl_status.txt",
     "usr/share/zoneinfo/**",
     "private/etc/localtime",
     "Library/Preferences/SystemConfiguration/preferences.plist",
@@ -106,6 +197,11 @@ pub const DISCOVERY_PATHS: &[&str] = &[
 /// `zoneinfo` is a zone database on the analyst's machine, used only when the evidence names
 /// the host zone but does not contain its data.
 pub fn discover<'s>(source: &'s Source, zoneinfo: Option<&Path>) -> Vec<Host<'s>> {
+    discover_with(source, &ZoneOptions { zoneinfo, ..ZoneOptions::default() })
+}
+
+/// [`discover`] with every zone option: a zone the analyst states, and the embedded database.
+pub fn discover_with<'s>(source: &'s Source, zones: &ZoneOptions) -> Vec<Host<'s>> {
     let mut roots = BTreeSet::new();
     for entry in source.entries() {
         for marker in ROOT_MARKERS {
@@ -135,7 +231,7 @@ pub fn discover<'s>(source: &'s Source, zoneinfo: Option<&Path>) -> Vec<Host<'s>
     if kept.is_empty() {
         kept.push(String::new());
     }
-    kept.iter().map(|root| Host::new(source, root, zoneinfo)).collect()
+    kept.iter().map(|root| Host::new(source, root, zones)).collect()
 }
 
 /// The directory in front of the first place `marker` starts at a segment boundary.
@@ -153,7 +249,7 @@ fn root_before<'p>(path: &'p str, marker: &str) -> Option<&'p str> {
 }
 
 impl<'s> Host<'s> {
-    fn new(source: &'s Source, root: &str, zoneinfo: Option<&Path>) -> Host<'s> {
+    fn new(source: &'s Source, root: &str, zones: &ZoneOptions) -> Host<'s> {
         let mut host = Host {
             name: String::new(),
             os: Os::Unknown,
@@ -161,6 +257,7 @@ impl<'s> Host<'s> {
             root: root.to_string(),
             tz: Tz::utc(),
             tz_description: String::new(),
+            zone: ZoneInfo { name: "UTC".into(), source: ZoneSource::Assumed, confidence: ZoneConfidence::Low },
             source,
             range: source.range_under(root),
         };
@@ -180,7 +277,7 @@ impl<'s> Host<'s> {
             let label = folder.map(str::to_string).or(file).unwrap_or_else(|| "host".into());
             host.name = uac_host_name(&label).unwrap_or(&label).to_string();
         }
-        (host.tz, host.tz_description) = host.zone(zoneinfo);
+        (host.tz, host.tz_description, host.zone) = host.zone(zones);
         host
     }
 
@@ -425,20 +522,23 @@ impl<'s> Host<'s> {
 
     /// The zone AIX names in `TZ=` in `/etc/environment`: an Olson name (looked up in `zoneinfo`)
     /// or a POSIX string such as `CST6CDT`.
-    fn aix_zone(&self, zoneinfo: Option<&Path>) -> Option<(Tz, String)> {
+    fn aix_zone(&self, zones: &ZoneOptions) -> Option<(Tz, String, ZoneInfo)> {
         let text = self.read_text("etc/environment")?;
         let spec = text
             .lines()
             .map(str::trim)
             .filter(|l| !l.starts_with(['#', '*']))
             .find_map(|l| l.strip_prefix("TZ=").map(|v| v.trim().trim_matches(['"', '\'']).to_string()))?;
-        if let (true, Some(dir)) = (is_zone_name(&spec), zoneinfo) {
-            if let Some(tz) = std::fs::read(dir.join(&spec)).ok().and_then(|bytes| Tz::parse(&bytes)) {
-                return Some((tz, format!("{spec} (TZ in etc/environment; zone data from {})", dir.display())));
+        if is_zone_name(&spec) {
+            if let Some((tz, how)) = named_zone_data(&spec, zones) {
+                let info =
+                    ZoneInfo { name: spec.clone(), source: ZoneSource::EvidenceName, confidence: ZoneConfidence::High };
+                return Some((tz, format!("{spec} (TZ in etc/environment; {how})"), info));
             }
         }
         let tz = Tz::from_posix(&spec)?;
-        Some((tz, format!("{spec} (POSIX TZ in etc/environment)")))
+        let info = ZoneInfo { name: spec.clone(), source: ZoneSource::EvidencePosix, confidence: ZoneConfidence::High };
+        Some((tz, format!("{spec} (POSIX TZ in etc/environment)"), info))
     }
 
     fn macos_identity(&self) -> (String, String) {
@@ -460,9 +560,36 @@ impl<'s> Host<'s> {
         (name.unwrap_or_default(), version.unwrap_or_default())
     }
 
-    /// The host zone: the TZif data in the evidence, else the named zone from `zoneinfo`,
-    /// else UTC. The description says which.
-    fn zone(&self, zoneinfo: Option<&Path>) -> (Tz, String) {
+    /// The zone a secondary file names: `ZONE=` in `etc/sysconfig/clock` (older Red Hat and SUSE),
+    /// `TIMEZONE=` in `etc/conf.d/clock` (older Gentoo and Arch), or the `Time zone:` line of a
+    /// `timedatectl` output a collector saved. These can lag behind `etc/localtime`, so a zone
+    /// taken from them is of medium confidence.
+    fn secondary_zone(&self) -> Option<(String, &'static str)> {
+        let setting = |rel: &'static str, key: &str| {
+            let text = self.read_text(rel)?;
+            let value =
+                text.lines().map(str::trim).filter(|l| !l.starts_with('#')).find_map(|l| l.strip_prefix(key))?;
+            let name = value.trim().trim_matches(['"', '\'']).trim().to_string();
+            is_zone_name(&name).then_some((name, rel))
+        };
+        let timedatectl = |rel: &'static str| {
+            let text = self.read_text(rel)?;
+            let line = text.lines().find_map(|l| l.trim().strip_prefix("Time zone:"))?;
+            let name = line.split_whitespace().next()?.to_string();
+            is_zone_name(&name).then_some((name, rel))
+        };
+        setting("etc/sysconfig/clock", "ZONE=")
+            .or_else(|| setting("etc/sysconfig/clock", "TIMEZONE="))
+            .or_else(|| setting("etc/conf.d/clock", "TIMEZONE="))
+            .or_else(|| timedatectl("../live_response/system/timedatectl.txt"))
+            .or_else(|| timedatectl("../live_response/system/timedatectl_status.txt"))
+    }
+
+    /// The host zone: the one the analyst states, else the TZif data in the evidence, else the
+    /// zone the evidence names with rules from `zoneinfo` or the embedded database, else UTC.
+    /// The description says which, in words; the `ZoneInfo` says it as data.
+    fn zone(&self, zones: &ZoneOptions) -> (Tz, String, ZoneInfo) {
+        let info = |name: &str, source, confidence| ZoneInfo { name: name.to_string(), source, confidence };
         let localtime = ["etc/localtime", "private/etc/localtime"];
         let link = localtime.iter().find_map(|p| self.lookup(p)?.link.clone());
         let named = link
@@ -471,33 +598,76 @@ impl<'s> Host<'s> {
             .or_else(|| self.read_text("etc/timezone").map(|t| t.trim().to_string()))
             .or_else(|| if self.os == Os::Solaris { self.solaris_tz() } else { None })
             .filter(|name| is_zone_name(name));
+
+        if let Some(forced) = zones.forced {
+            if let Some((tz, how)) = resolve_zone(forced, zones) {
+                let differs = named.as_deref().filter(|name| *name != forced);
+                let note = differs.map(|name| format!("; the evidence names {name}")).unwrap_or_default();
+                let description = format!("{forced} (set with --timezone; {how}{note})");
+                return (tz, description, info(forced, ZoneSource::Analyst, ZoneConfidence::High));
+            }
+        }
         let label = named.clone().unwrap_or_else(|| "unnamed zone".into());
 
         if let Some(tz) = localtime.iter().find_map(|p| Tz::parse(&self.read(p)?)) {
-            return (tz, format!("{label} (zone data from the evidence)"));
+            let name = named.as_deref().unwrap_or("");
+            return (
+                tz,
+                format!("{label} (zone data from the evidence)"),
+                info(name, ZoneSource::EvidenceData, ZoneConfidence::High),
+            );
         }
         // Solaris has no `etc/localtime`: its zone data is under `usr/share/lib/zoneinfo`.
         if let Some(name) = named.as_deref().filter(|_| self.os == Os::Solaris) {
             if let Some(tz) = self.read(&format!("usr/share/lib/zoneinfo/{name}")).and_then(|data| Tz::parse(&data)) {
-                return (tz, format!("{name} (TZ in the evidence; zone data from the evidence)"));
+                return (
+                    tz,
+                    format!("{name} (TZ in the evidence; zone data from the evidence)"),
+                    info(name, ZoneSource::EvidenceData, ZoneConfidence::High),
+                );
             }
             if matches!(name, "UTC" | "GMT" | "Etc/UTC" | "Etc/GMT") {
-                return (Tz::utc(), format!("{name} (TZ in the evidence)"));
+                return (
+                    Tz::utc(),
+                    format!("{name} (TZ in the evidence)"),
+                    info(name, ZoneSource::EvidenceName, ZoneConfidence::High),
+                );
             }
         }
-        if let (Some(name), Some(dir)) = (&named, zoneinfo) {
-            if let Some(tz) = std::fs::read(dir.join(name)).ok().and_then(|bytes| Tz::parse(&bytes)) {
-                return (tz, format!("{name} (named in the evidence; zone data from {})", dir.display()));
+        if let Some(name) = &named {
+            if let Some((tz, how)) = named_zone_data(name, zones) {
+                return (
+                    tz,
+                    format!("{name} (named in the evidence; {how})"),
+                    info(name, ZoneSource::EvidenceName, ZoneConfidence::High),
+                );
             }
         }
         if self.os == Os::Aix {
-            if let Some(found) = self.aix_zone(zoneinfo) {
+            if let Some(found) = self.aix_zone(zones) {
                 return found;
             }
         }
+        if named.is_none() {
+            if let Some((name, file)) = self.secondary_zone() {
+                if let Some((tz, how)) = named_zone_data(&name, zones) {
+                    return (
+                        tz,
+                        format!("{name} (named in {file}; {how})"),
+                        info(&name, ZoneSource::EvidenceName, ZoneConfidence::Medium),
+                    );
+                }
+                return (
+                    Tz::utc(),
+                    format!("UTC (assumed; no zone data found for {name}, named in {file})"),
+                    info("UTC", ZoneSource::Assumed, ZoneConfidence::Low),
+                );
+            }
+        }
+        let assumed = info("UTC", ZoneSource::Assumed, ZoneConfidence::Low);
         match named {
-            Some(name) => (Tz::utc(), format!("UTC (assumed; no zone data found for {name})")),
-            None => (Tz::utc(), "UTC (assumed; the evidence names no zone)".into()),
+            Some(name) => (Tz::utc(), format!("UTC (assumed; no zone data found for {name})"), assumed),
+            None => (Tz::utc(), "UTC (assumed; the evidence names no zone)".into(), assumed),
         }
     }
 
@@ -635,6 +805,21 @@ fn normalize(path: &str) -> Option<String> {
 }
 
 /// A zone name is a relative path of plain segments; anything else is not looked up.
+/// The rules of a zone the evidence names: from the analyst's zone database, else from the
+/// embedded one, with where they came from.
+fn named_zone_data(name: &str, zones: &ZoneOptions) -> Option<(Tz, String)> {
+    if let Some(dir) = zones.zoneinfo {
+        if let Some(tz) = std::fs::read(dir.join(name)).ok().and_then(|bytes| Tz::parse(&bytes)) {
+            return Some((tz, format!("zone data from {}", dir.display())));
+        }
+    }
+    if zones.embedded {
+        let tz = jiff_tzdb::get(name).and_then(|(_, data)| Tz::parse(data))?;
+        return Some((tz, format!("zone data from the built-in IANA database {}", jiff_tzdb::VERSION)));
+    }
+    None
+}
+
 fn is_zone_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() < 64
@@ -921,5 +1106,100 @@ mod tests {
         assert!(!is_zone_name("../../etc/shadow"));
         assert!(!is_zone_name("/etc/passwd"));
         assert!(!is_zone_name(""));
+    }
+
+    /// 2026-12-04T14:00:00 on a Chicago wall clock is 20:00 UTC (CST, UTC-6); in July it is CDT.
+    #[test]
+    fn a_named_zone_is_converted_with_the_embedded_database() {
+        let source = Source::from_memory(&[
+            (
+                "etc/hostname",
+                b"web01
+",
+            ),
+            (
+                "etc/timezone",
+                b"America/Chicago
+",
+            ),
+        ]);
+        let zones = ZoneOptions { embedded: true, ..ZoneOptions::default() };
+        let host = &discover_with(&source, &zones)[0];
+        assert_eq!(host.zone.name, "America/Chicago");
+        assert_eq!((host.zone.source, host.zone.confidence), (ZoneSource::EvidenceName, ZoneConfidence::High));
+        assert!(host.tz_description.contains("built-in IANA database"), "{}", host.tz_description);
+        let winter = 1_796_392_800; // 2026-12-04T14:00:00 as if UTC
+        assert_eq!(host.tz.to_utc(winter), winter + 6 * 3600);
+        let summer = 1_783_346_400; // 2026-07-06T14:00:00 as if UTC
+        assert_eq!(host.tz.to_utc(summer), summer + 5 * 3600);
+
+        // Without the embedded database (and with no zone directory) the old fallback stands.
+        let host = &discover(&source, None)[0];
+        assert_eq!((host.zone.source, host.zone.confidence), (ZoneSource::Assumed, ZoneConfidence::Low));
+        assert!(host.tz.is_utc_fallback());
+    }
+
+    #[test]
+    fn the_analysts_zone_overrides_the_evidence_and_says_so() {
+        let source = Source::from_memory(&[
+            (
+                "etc/hostname",
+                b"web01
+",
+            ),
+            (
+                "etc/timezone",
+                b"Europe/Berlin
+",
+            ),
+        ]);
+        let zones = ZoneOptions { embedded: true, forced: Some("America/Chicago"), ..ZoneOptions::default() };
+        let host = &discover_with(&source, &zones)[0];
+        assert_eq!((host.zone.name.as_str(), host.zone.source), ("America/Chicago", ZoneSource::Analyst));
+        assert!(host.tz_description.contains("the evidence names Europe/Berlin"), "{}", host.tz_description);
+        assert_eq!(host.tz.to_utc(1_796_392_800), 1_796_392_800 + 6 * 3600);
+
+        // A POSIX string and plain UTC are accepted; nonsense is refused.
+        let posix = ZoneOptions { forced: Some("CST6CDT,M3.2.0,M11.1.0"), ..ZoneOptions::default() };
+        assert_eq!(discover_with(&source, &posix)[0].tz.to_utc(1_796_392_800), 1_796_392_800 + 6 * 3600);
+        let utc = resolve_zone("UTC", &ZoneOptions::default()).unwrap().0;
+        assert!(!utc.is_utc_fallback() && utc.to_utc(1_796_392_800) == 1_796_392_800);
+        assert!(resolve_zone("Not/A_Zone", &zones).is_none());
+        assert!(resolve_zone("../../etc/passwd", &zones).is_none());
+    }
+
+    #[test]
+    fn a_zone_named_only_by_a_secondary_file_is_of_medium_confidence() {
+        let zones = ZoneOptions { embedded: true, ..ZoneOptions::default() };
+        let clock: &[u8] = b"# set by the installer
+ZONE=\"America/Chicago\"
+UTC=true
+";
+        let source = Source::from_memory(&[
+            (
+                "etc/hostname",
+                b"old
+",
+            ),
+            ("etc/sysconfig/clock", clock),
+        ]);
+        let host = &discover_with(&source, &zones)[0];
+        assert_eq!(host.zone.name, "America/Chicago");
+        assert_eq!((host.zone.source, host.zone.confidence), (ZoneSource::EvidenceName, ZoneConfidence::Medium));
+        assert!(host.tz_description.contains("etc/sysconfig/clock"), "{}", host.tz_description);
+
+        let status: &[u8] = b"      Local time: Fri 2026-12-04 14:00:00 CST
+       Time zone: America/Chicago (CST, -0600)
+";
+        let source = Source::from_memory(&[
+            (
+                "c/[root]/etc/hostname",
+                b"uac
+",
+            ),
+            ("c/live_response/system/timedatectl.txt", status),
+        ]);
+        let host = &discover_with(&source, &zones)[0];
+        assert_eq!((host.zone.name.as_str(), host.zone.confidence), ("America/Chicago", ZoneConfidence::Medium));
     }
 }

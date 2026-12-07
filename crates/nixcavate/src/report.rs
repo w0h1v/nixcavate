@@ -26,6 +26,16 @@ pub fn print_summary(manifest: &Manifest, output: &Path, color: bool) {
     if manifest.hosts.is_empty() {
         println!("  no hosts found in the evidence");
     }
+    let assumed: Vec<&str> = manifest.hosts.iter().filter(|h| h.zone_assumed()).map(|h| h.name.as_str()).collect();
+    if !assumed.is_empty() {
+        let warning = format!(
+            "  WARNING  zone unknown for {}: UTC was assumed, so every time written without a zone \
+             (syslog, shell history, most text logs) may be off by the host's real offset. \
+             Pass --timezone <ZONE> to set it",
+            printable(&assumed.join(", "))
+        );
+        println!("{}", paint("1;33", &warning));
+    }
     let failed_text = format!("{failed} failed");
     println!(
         "  tasks    {} succeeded, {} skipped, {}",

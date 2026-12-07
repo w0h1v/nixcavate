@@ -1720,7 +1720,7 @@ const INLINE_PAYLOAD: [&str; 8] =
     ["socket", "/dev/tcp/", "pty.spawn", "urlopen", "b64decode", "base64", "fromhex", "decompress"];
 
 /// `/a//b/./c/../d` to `/a/b/d`. Relative paths are returned as they are.
-fn resolve_path(path: &str) -> String {
+pub(crate) fn resolve_path(path: &str) -> String {
     if !path.starts_with('/') {
         return path.to_string();
     }
@@ -1740,7 +1740,7 @@ fn resolve_path(path: &str) -> String {
 /// True for a path in a world-writable or temporary directory: the system temp directories,
 /// `/Users/Shared`, and macOS per-user `/var/folders/xx/yyyy/T`. Case does not matter (the
 /// default macOS volume ignores it) and `//`, `/./` and `/../` are resolved first.
-fn starts_with_temp(path: &str) -> bool {
+pub(crate) fn starts_with_temp(path: &str) -> bool {
     let path = resolve_path(path).to_ascii_lowercase();
     if TEMP_DIRS.iter().any(|dir| path == *dir || path.strip_prefix(dir).is_some_and(|rest| rest.starts_with('/'))) {
         return true;
@@ -1755,12 +1755,12 @@ fn has_word(command: &str, needle: &str) -> bool {
 }
 
 /// The file name of a command word, lower-cased, without systemd's `-@+!:` prefixes.
-fn base_name(word: &str) -> String {
+pub(crate) fn base_name(word: &str) -> String {
     let word = word.trim_start_matches(['-', '@', '+', '!', ':']);
     word.rsplit('/').next().unwrap_or("").to_ascii_lowercase()
 }
 
-fn is_interpreter(word: &str) -> bool {
+pub(crate) fn is_interpreter(word: &str) -> bool {
     let name = base_name(word);
     INTERPRETERS.contains(&name.as_str()) || name.starts_with("python")
 }
@@ -1771,10 +1771,10 @@ fn is_assignment(word: &str) -> bool {
 }
 
 /// One simple command of a command line.
-struct Segment {
+pub(crate) struct Segment {
     /// Joined to the previous segment by a single `|`.
-    piped: bool,
-    words: Vec<String>,
+    pub(crate) piped: bool,
+    pub(crate) words: Vec<String>,
 }
 
 impl Segment {
@@ -1804,16 +1804,16 @@ impl Segment {
         None
     }
 
-    fn command(&self) -> Option<&str> {
+    pub(crate) fn command(&self) -> Option<&str> {
         self.command_index().map(|i| self.words[i].as_str())
     }
 
-    fn name(&self) -> String {
+    pub(crate) fn name(&self) -> String {
         self.command().map(base_name).unwrap_or_default()
     }
 
     /// The words after the command word.
-    fn args(&self) -> &[String] {
+    pub(crate) fn args(&self) -> &[String] {
         self.command_index().map_or(&[], |i| &self.words[i + 1..])
     }
 
@@ -1824,7 +1824,7 @@ impl Segment {
     }
 
     /// The file this segment runs: the command, or the script an interpreter is given.
-    fn runs(&self) -> impl Iterator<Item = &str> {
+    pub(crate) fn runs(&self) -> impl Iterator<Item = &str> {
         let command = self.command().filter(|c| c.contains('/') || c.starts_with("./"));
         command.into_iter().chain(self.script())
     }
@@ -1857,7 +1857,7 @@ fn expand_braces(text: &str) -> String {
 /// A command line as simple commands: the comment cut off, quotes removed (so the command of
 /// `sh -c "cd /tmp; ./x"` is read like any other), `${IFS}` read as a space, and split at
 /// `; | & ( )`. `sh -c` is split once more, so its string is a command of its own.
-fn segments(command: &str) -> Vec<Segment> {
+pub(crate) fn segments(command: &str) -> Vec<Segment> {
     let mut text = command.replace("${IFS}", " ").replace("$IFS", " ").replace('\n', ";");
     if let Some((at, _)) =
         text.char_indices().find(|&(i, c)| c == '#' && (i == 0 || text[..i].ends_with([' ', '\t', ';'])))

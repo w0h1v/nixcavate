@@ -1,5 +1,6 @@
 //! Turns hosts and artifacts into tasks: one per file, or one per chunk of a large text file.
 
+use crate::profile::ExtraPath;
 use nixcavate_artifacts::{artifacts, text, Artifact};
 use nixcavate_source::host::DISCOVERY_PATHS;
 use nixcavate_source::{Data, Entry, Host, Os, Pattern};
@@ -37,13 +38,18 @@ impl Task<'_> {
 
 /// The paths a compressed tar must keep while it streams by: everything any artifact or host
 /// discovery could read, matched under any prefix because host roots are not known yet.
-pub fn keep_patterns() -> Vec<Pattern> {
+pub fn keep_patterns(extra: &[ExtraPath]) -> Vec<Pattern> {
     let artifact_paths = artifacts().flat_map(|a| a.paths.iter().chain(a.companions));
-    artifact_paths.chain(DISCOVERY_PATHS).map(|p| Pattern::new(p)).collect()
+    artifact_paths
+        .chain(DISCOVERY_PATHS)
+        .chain(extra.iter().map(|(_, pattern)| pattern))
+        .map(|p| Pattern::new(p))
+        .collect()
 }
 
-/// Plans every task, largest first. `selected` filters artifacts (`--only`, `--skip`).
-pub fn plan<'a>(hosts: &'a [Host<'a>], selected: &dyn Fn(&Artifact) -> bool) -> Vec<Task<'a>> {
+/// Plans every task, largest first. `selected` filters artifacts (`--only`, `--skip`); `extra`
+/// adds a profile's patterns to the artifacts' own.
+pub fn plan<'a>(hosts: &'a [Host<'a>], selected: &dyn Fn(&Artifact) -> bool, extra: &[ExtraPath]) -> Vec<Task<'a>> {
     let mut tasks = Vec::new();
     for (host_index, host) in hosts.iter().enumerate() {
         for artifact in artifacts().filter(|a| selected(a)) {
@@ -52,7 +58,8 @@ pub fn plan<'a>(hosts: &'a [Host<'a>], selected: &dyn Fn(&Artifact) -> bool) -> 
             }
             // Keyed by path so a file matched by two patterns is parsed once.
             let mut matches = BTreeMap::new();
-            for pattern in artifact.paths {
+            let added = extra.iter().filter(|(a, _)| a.id == artifact.id).map(|(_, pattern)| pattern);
+            for pattern in artifact.paths.iter().chain(added) {
                 let pattern = Pattern::new(pattern);
                 matches.extend(host.find(&pattern).filter(|e| wanted(artifact, e)).map(|e| (e.path.as_str(), e)));
             }

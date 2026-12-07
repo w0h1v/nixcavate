@@ -7,7 +7,7 @@ use crate::auto_parse::{parse_all, Options};
 use crate::hunt_checks::{executable_text, text, Severity, CHECKS};
 use crate::{Common, OutputType, EXIT_OK, EXIT_PARTIAL};
 use clap::Args;
-use joins::Joins;
+pub(crate) use joins::Joins;
 use nixcavate_core::manifest::Status;
 use nixcavate_core::row::csv_field;
 use nixcavate_source::glob::wildcard;
@@ -184,6 +184,20 @@ const COLUMNS: [&str; 14] = [
     "reason",
 ];
 
+/// The persistence checks a record matches, with the reason for each. Where a generic and a
+/// "suspicious" variant of one technique both match, only the stronger is kept.
+pub(crate) fn check_hits(record: &Value, joins: &Joins) -> Vec<(&'static crate::hunt_checks::Check, String)> {
+    let joined = joins.annotate(record);
+    let record = joined.as_ref().unwrap_or(record);
+    let artifact = text(record, "artifact");
+    let hits: Vec<_> =
+        CHECKS.iter().filter(|c| c.artifact == artifact).filter_map(|c| Some((c, (c.test)(record)?))).collect();
+    hits.iter()
+        .filter(|(c, _)| !hits.iter().any(|(o, _)| o.technique == c.technique && o.severity > c.severity))
+        .cloned()
+        .collect()
+}
+
 /// Everything the checks and the profile say about one parsed record.
 fn evaluate(record: &Value, profile: &Profile, joins: &Joins) -> Vec<Finding> {
     let joined = joins.annotate(record);
@@ -252,8 +266,16 @@ pub fn run(args: HuntArgs) -> Result<u8, String> {
     let scratch = crate::auto_parse::private_temp_dir("nixcavate-hunt")
         .map_err(|e| format!("cannot create a scratch directory: {e}"))?;
     let common = Common { output_type: OutputType::Jsonl, clobber: true, quiet: true, ..args.common };
-    let collected = parse_all(&Options { evidence, output: scratch.clone(), only, skip: vec![], common })
-        .and_then(|manifest| Ok((read_findings(&manifest.tasks, &scratch, &profile)?, manifest.tasks)));
+    let collected = parse_all(&Options {
+        evidence,
+        output: scratch.clone(),
+        only,
+        skip: vec![],
+        extra_paths: vec![],
+        retain: None,
+        common,
+    })
+    .and_then(|manifest| Ok((read_findings(&manifest.tasks, &scratch, &profile)?, manifest.tasks)));
     let _ = fs::remove_dir_all(&scratch);
     let (mut findings, tasks) = collected?;
 

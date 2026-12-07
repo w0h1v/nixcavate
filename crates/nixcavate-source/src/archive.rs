@@ -8,6 +8,7 @@ use std::fs;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Cursor, Read};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 /// A kept tar entry up to this size stays in memory; a larger one is spooled to scratch.
@@ -24,6 +25,72 @@ pub(crate) fn keep_budget(archive_len: u64) -> u64 {
 
 /// Memory an xz stream may ask for. Real archives use a dictionary of at most 64 MiB.
 const XZ_MEMORY: u64 = 256 << 20;
+
+/// Files to keep from a compressed tar although no artifact reads them: the places an intruder
+/// leaves tools and results (`/tmp`, `/dev/shm`, home directories). A compressed tar is read
+/// once, front to back, so whatever is not kept as it passes is gone; this keeps a bounded
+/// amount of it for file triage. Sizes come from the archive and are not trusted: one file
+/// and the whole selection each have a budget, and a file past either is listed but not kept.
+pub struct Retention<'a> {
+    /// Decides by path whether a file is wanted.
+    pub wanted: &'a (dyn Fn(&str) -> bool + Sync),
+    /// The largest single file kept.
+    pub max_file: u64,
+    /// The most kept in all, over every archive of the run.
+    pub max_total: u64,
+    used: AtomicU64,
+    skipped_files: AtomicU64,
+    skipped_bytes: AtomicU64,
+}
+
+impl<'a> Retention<'a> {
+    pub fn new(wanted: &'a (dyn Fn(&str) -> bool + Sync), max_file: u64, max_total: u64) -> Self {
+        Retention {
+            wanted,
+            max_file,
+            max_total,
+            used: AtomicU64::new(0),
+            skipped_files: AtomicU64::new(0),
+            skipped_bytes: AtomicU64::new(0),
+        }
+    }
+
+    /// True when the file is wanted and fits both budgets; its size is then counted.
+    fn admit(&self, path: &str, size: u64) -> bool {
+        if !(self.wanted)(path) {
+            return false;
+        }
+        let fits = size <= self.max_file && self.reserve(size);
+        if !fits {
+            self.skipped_files.fetch_add(1, Ordering::Relaxed);
+            self.skipped_bytes.fetch_add(size, Ordering::Relaxed);
+        }
+        fits
+    }
+
+    /// Counts `size` against the total budget, if it still fits.
+    fn reserve(&self, size: u64) -> bool {
+        let mut used = self.used.load(Ordering::Relaxed);
+        loop {
+            let Some(total) = used.checked_add(size).filter(|total| *total <= self.max_total) else { return false };
+            match self.used.compare_exchange_weak(used, total, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => return true,
+                Err(now) => used = now,
+            }
+        }
+    }
+
+    /// Bytes kept so far.
+    pub fn used(&self) -> u64 {
+        self.used.load(Ordering::Relaxed)
+    }
+
+    /// The wanted files that were not kept because they were over a budget: how many, and
+    /// their size in all.
+    pub fn skipped(&self) -> (u64, u64) {
+        (self.skipped_files.load(Ordering::Relaxed), self.skipped_bytes.load(Ordering::Relaxed))
+    }
+}
 
 pub(crate) struct Listing {
     pub entries: Vec<Entry>,
@@ -71,10 +138,11 @@ pub(crate) fn wrapped_uac(path: &str) -> Option<&str> {
 pub(crate) fn nested_tar_gz(
     data: &[u8],
     keep: &dyn Fn(&str) -> bool,
+    retention: Option<&Retention>,
     scratch: &Path,
     warnings: &mut Vec<String>,
 ) -> io::Result<Vec<Entry>> {
-    tar_entries(flate2::read::MultiGzDecoder::new(data), None, keep, scratch, data.len() as u64, warnings)
+    tar_entries(flate2::read::MultiGzDecoder::new(data), None, keep, retention, scratch, data.len() as u64, warnings)
 }
 
 /// Compressed streams a tar archive may be wrapped in.
@@ -122,13 +190,19 @@ fn decompressed_file(kind: Compression, path: &Path) -> io::Result<Box<dyn Read>
 /// about 10% more of the listing time on a cached file; below this size the mapping is cheaper.
 const STREAM_FROM: u64 = 2 << 30;
 
-pub(crate) fn open(path: &Path, keep: &dyn Fn(&str) -> bool, scratch: &Path) -> io::Result<Listing> {
-    open_streaming_from(path, keep, scratch, STREAM_FROM)
+pub(crate) fn open(
+    path: &Path,
+    keep: &dyn Fn(&str) -> bool,
+    retention: Option<&Retention>,
+    scratch: &Path,
+) -> io::Result<Listing> {
+    open_streaming_from(path, keep, retention, scratch, STREAM_FROM)
 }
 
 fn open_streaming_from(
     path: &Path,
     keep: &dyn Fn(&str) -> bool,
+    retention: Option<&Retention>,
     scratch: &Path,
     stream_from: u64,
 ) -> io::Result<Listing> {
@@ -153,7 +227,7 @@ fn open_streaming_from(
         };
         // A compressed disk image or log is a common thing to pass by mistake. It fails as a
         // tar, or, when it starts with zeros, reads as an empty one.
-        let listed = tar_entries(stream, None, keep, scratch, data.len() as u64, &mut warnings);
+        let listed = tar_entries(stream, None, keep, retention, scratch, data.len() as u64, &mut warnings);
         if !matches!(&listed, Ok(entries) if !entries.is_empty()) {
             let mut head = Vec::new();
             let read = decompress(kind, data).ok().map(|s| s.take(512).read_to_end(&mut head));
@@ -165,7 +239,7 @@ fn open_streaming_from(
         }
         listed?
     } else if data.get(257..262) == Some(b"ustar") {
-        tar_entries(Cursor::new(data), Some(data.len()), keep, scratch, data.len() as u64, &mut warnings)?
+        tar_entries(Cursor::new(data), Some(data.len()), keep, retention, scratch, data.len() as u64, &mut warnings)?
     } else {
         return Err(io::Error::other("not a directory, disk image, tar or zip archive"));
     };
@@ -178,6 +252,7 @@ fn tar_entries(
     reader: impl Read,
     mapped_len: Option<usize>,
     keep: &dyn Fn(&str) -> bool,
+    retention: Option<&Retention>,
     scratch: &Path,
     archive_len: u64,
     warnings: &mut Vec<String>,
@@ -218,7 +293,10 @@ fn tar_entries(
             let range = start..start.saturating_add(entry.size as usize);
             entry.store = match mapped_len {
                 Some(len) if !kind.is_gnu_sparse() && range.end <= len => Store::Slice(range),
-                _ if !keep(&entry.path) => Store::Dropped,
+                // Not read by any artifact: kept only if file triage wants it and it fits the budget.
+                _ if !keep(&entry.path) && !retention.is_some_and(|r| r.admit(&entry.path, entry.size)) => {
+                    Store::Dropped
+                }
                 _ if kept.saturating_add(entry.size) > budget => {
                     over_budget += 1;
                     Store::Dropped
@@ -366,7 +444,7 @@ mod tests {
         fs::write(&file, tar_gz()).unwrap();
         let keep = |_: &str| true;
         let listed = |stream_from: u64| {
-            open_streaming_from(&file, &keep, &dir.join(format!("scratch{stream_from}")), stream_from).unwrap()
+            open_streaming_from(&file, &keep, None, &dir.join(format!("scratch{stream_from}")), stream_from).unwrap()
         };
         let (mapped, streamed) = (listed(u64::MAX), listed(0));
         assert!(mapped.map.is_some() && streamed.map.is_none());
@@ -376,6 +454,56 @@ mod tests {
         // Small entries stay in memory, large ones are spooled; both kinds are readable.
         assert!(matches!(streamed.entries[0].store, Store::Memory(_)));
         assert!(matches!(&streamed.entries[1].store, Store::File(p) if fs::read(p).unwrap().len() == 3 << 20));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// What no artifact reads is dropped from a compressed tar, unless file triage wants it and
+    /// it fits the budgets: one file, and everything together.
+    #[test]
+    fn a_bounded_selection_of_unrequested_files_is_retained() {
+        let mut builder = tar::Builder::new(Vec::new());
+        let files: [(&str, usize); 5] = [
+            ("[root]/etc/passwd", 26),
+            ("[root]/tmp/tool.class", 400),
+            ("[root]/tmp/huge.bin", 5000),
+            ("[root]/tmp/second.sh", 400),
+            ("[root]/usr/share/doc/readme", 100),
+        ];
+        for (name, size) in files {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(size as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder.append_data(&mut header, name, &vec![b'x'; size][..]).unwrap();
+        }
+        let tar = builder.into_inner().unwrap();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        io::Write::write_all(&mut gz, &tar).unwrap();
+        let dir = std::env::temp_dir().join(format!("nixcavate-retention-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("c.tar.gz");
+        fs::write(&file, gz.finish().unwrap()).unwrap();
+
+        let keep = |path: &str| path.ends_with("etc/passwd");
+        let wanted = |path: &str| path.contains("/tmp/");
+        let kept = |listing: &Listing| -> Vec<String> {
+            listing.entries.iter().filter(|e| !matches!(e.store, Store::Dropped)).map(|e| e.path.clone()).collect()
+        };
+        let plain = open(&file, &keep, None, &dir.join("a")).unwrap();
+        assert_eq!(kept(&plain), ["[root]/etc/passwd"]);
+        assert_eq!(plain.entries.len(), 5, "dropped entries are still listed");
+
+        // 1000 bytes per file: the 5000-byte file is listed, not kept.
+        let retention = Retention::new(&wanted, 1000, 10_000);
+        let listing = open(&file, &keep, Some(&retention), &dir.join("b")).unwrap();
+        assert_eq!(kept(&listing), ["[root]/etc/passwd", "[root]/tmp/tool.class", "[root]/tmp/second.sh"]);
+        assert_eq!((retention.used(), retention.skipped()), (800, (1, 5000)));
+
+        // 500 bytes in all: the first wanted file fits, the second does not.
+        let retention = Retention::new(&wanted, 1000, 500);
+        let listing = open(&file, &keep, Some(&retention), &dir.join("c")).unwrap();
+        assert_eq!(kept(&listing), ["[root]/etc/passwd", "[root]/tmp/tool.class"]);
+        assert_eq!(retention.skipped(), (2, 5400));
         fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -34,6 +34,24 @@ evidence ──► Source ──► Host ──► plan ──► tasks ──�
 7. **super-timeline**. Memory-maps the runs and merges them in parallel. No artifact is parsed
    a second time.
 
+## `analyze`
+
+`analyze` is `auto-parse` with a second act, in the `nixcavate` crate. While the evidence is
+still open it triages the files no parser reads (`triage`, `secrets`), then reads the JSON
+Lines the parsers wrote, line by line, three times: once over the small artifacts other
+records are joined to (enablement, accounts, what root is set to run), once over the file
+listing for the owner and mode of the paths the first pass asked for, and once over
+everything, giving each record to the command classifier (`threat`), the persistence checks
+(`hunt_checks`), the execution joins and the rules (`detect`, `rules`). Rules and Sigma rules
+compile to one representation and read records through the detection view (`schema`), which
+names fields the same over every artifact without changing the records. `findings` holds the
+finding and the redaction every finding's evidence goes through; `coverage` says what was
+searched. Regular expressions are used here, in rules and redaction, and still not in parsers.
+
+A compressed tar is read once, so what triage wants must be chosen as it goes by:
+`Source::open_retaining` takes a `Retention` (a path test and two byte budgets) beside the
+keep patterns of the artifacts.
+
 ## Crates
 
 | Crate | Holds | Depends on |

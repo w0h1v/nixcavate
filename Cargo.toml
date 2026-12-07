@@ -49,6 +49,17 @@ rusqlite = { version = "0.42", features = ["bundled", "limits"] }
 sha2 = "0.10"
 # Persistence-hunter allow/block profiles: pure-Rust serde YAML parser, no unsafe, no libyaml.
 serde-saphyr = "2.1"
+# The IANA time zone database as compiled TZif, embedded: a host zone named in the evidence is
+# converted correctly on an analyst machine that has no zone database (Windows).
+jiff-tzdb = "1.0"
+# Analyst-written detection rules and IOC lists are matched with regular expressions. Used only
+# by `analyze` over parsed records, never on a parser's hot path.
+regex = "1.11"
+# One pass over a record or a file for every indicator of an IOC list at once.
+aho-corasick = "1.1"
+# Optional (`--features yara`): scans triaged files with YARA rules. Off by default: it is a
+# large dependency that most runs do not need.
+yara-x = { version = "1.25", default-features = false }
 # Snapshot tests (dev only).
 insta = "1.49"
 

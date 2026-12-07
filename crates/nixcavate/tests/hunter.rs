@@ -769,6 +769,7 @@ fn kubernetes_node_and_remote_access_tools_yield_exactly_the_planted_findings() 
         .all(|f| !(field(f, "check") == "vpn-hook-suspicious" && field(f, "source_path").ends_with("wg0.conf"))));
 }
 
+#[cfg(unix)]
 const ESXI_PLANTED: &[(&str, &str)] = &[
     ("authorized-key-root", "etc/ssh/keys-root/authorized_keys"),
     ("cron-suspicious-command", "var/spool/cron/crontabs/root"),

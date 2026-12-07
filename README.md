@@ -19,8 +19,15 @@ timeline instead.
 ```sh
 cargo build --release                    # the binary is target/release/nixcavate
 
+# Triage a collection: findings, timeline, file triage, coverage and a summary
+nixcavate analyze -f uac-web01-linux-20260101.tar.gz -o case \
+    --start 2026-03-01 --end 2026-03-08 --ioc iocs.yml
+
 # Parse everything in a collection
 nixcavate auto-parse -f uac-web01-linux-20260101.tar.gz -o out
+
+# What does that run cover, and what can it not speak for?
+nixcavate coverage -d out --start 2026-03-01 --end 2026-03-08
 
 # Build the timeline from that run, with Sigma detections merged in
 nixcavate super-timeline -d out --sigma chopchopgo.json
@@ -40,16 +47,22 @@ nixcavate list
 
 | Command | Purpose |
 |---|---|
+| `analyze` | Parse the evidence, run every detector, and write findings, a timeline, file triage, coverage and a summary ([docs/ANALYZE.md](docs/ANALYZE.md)) |
 | `auto-parse` | Find each host in the evidence, run every parser, write per-host results and `manifest.json` |
 | `parse <artifact>` | Run one parser on one file (`-f`) or on every match in a directory or archive (`-d`) |
 | `super-timeline` | Merge the timeline events of a parsed run, and imported Sigma results, into one sorted file |
 | `persistence-hunter` | Run persistence checks mapped to ATT&CK, with a YAML allow/block profile |
+| `coverage` | Say what a parsed run covers and what it cannot speak for: zone, gaps, unread inputs |
 | `list` | Show every artifact, its OS, its category and the paths it reads |
 
 Shared options: `-d` directory, `-f` file, `-o` output, `-t csv|json|jsonl`, `-T` threads,
 `-C` replace an earlier run, `-q` quiet, `-K` no color. `auto-parse` also takes
 `--only` and `--skip` with artifact ids. `--max-expansion` bounds how far compressed
-evidence may expand (a guard against decompression bombs). Every command has `--help`.
+evidence may expand (a guard against decompression bombs). `--timezone ZONE` sets the zone of
+every host when the evidence does not say, or says it wrongly; a zone the evidence only names
+is resolved in the IANA database built into nixcavate, so it works on any analysis machine.
+`--profile` adds an application's log paths (`teamforge`, `jboss`, or a YAML file). Every
+command has `--help`.
 
 ## Inputs
 
