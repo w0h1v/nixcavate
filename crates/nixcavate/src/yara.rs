@@ -11,27 +11,31 @@ use serde_json::Value;
 use std::path::PathBuf;
 
 /// Refuses `--yara-rules` in a build that cannot honour it, before any evidence is read.
-pub fn check(paths: &[PathBuf]) -> Result<(), String> {
+fn check(paths: &[PathBuf]) -> Result<(), String> {
     if paths.is_empty() || cfg!(feature = "yara") {
         return Ok(());
     }
     Err("--yara-rules: this build has no YARA support; build with `cargo build --release --features yara`".into())
 }
 
+/// The rules, compiled before any evidence is read, so that a rule file that does not compile
+/// stops a strict run at once and not after the parsing.
 #[cfg(not(feature = "yara"))]
-pub fn scan(
-    paths: &[PathBuf],
-    _hosts: &[Host],
-    _records: &[Value],
-    _strict: bool,
-    _findings: &mut Vec<Finding>,
-) -> Result<Value, String> {
+pub struct Prepared;
+
+#[cfg(not(feature = "yara"))]
+pub fn prepare(paths: &[PathBuf], _strict: bool) -> Result<Prepared, String> {
     check(paths)?;
-    Ok(serde_json::json!({"status": "not_searched", "reason": "no YARA rules were given"}))
+    Ok(Prepared)
+}
+
+#[cfg(not(feature = "yara"))]
+pub fn scan(_prepared: &Prepared, _hosts: &[Host], _records: &[Value], _findings: &mut Vec<Finding>) -> Value {
+    serde_json::json!({"status": "not_searched", "reason": "no YARA rules were given"})
 }
 
 #[cfg(feature = "yara")]
-pub use enabled::scan;
+pub use enabled::{prepare, scan, Prepared};
 
 #[cfg(feature = "yara")]
 mod enabled {
@@ -62,15 +66,17 @@ mod enabled {
         Ok(())
     }
 
-    pub fn scan(
-        paths: &[PathBuf],
-        hosts: &[Host],
-        records: &[Value],
-        strict: bool,
-        findings: &mut Vec<Finding>,
-    ) -> Result<Value, String> {
+    pub struct Prepared {
+        /// `None` when no rules were given.
+        rules: Option<yara_x::Rules>,
+        packs: Vec<Value>,
+        rejected: Vec<Value>,
+    }
+
+    pub fn prepare(paths: &[PathBuf], strict: bool) -> Result<Prepared, String> {
+        check(paths)?;
         if paths.is_empty() {
-            return Ok(json!({"status": "not_searched", "reason": "no YARA rules were given"}));
+            return Ok(Prepared { rules: None, packs: Vec::new(), rejected: Vec::new() });
         }
         let mut files = Vec::new();
         for path in paths {
@@ -96,9 +102,26 @@ mod enabled {
                 Value::Array(rejected)
             ));
         }
-        let rules = compiler.build();
+        Ok(Prepared { rules: Some(compiler.build()), packs, rejected })
+    }
+
+    pub fn scan(prepared: &Prepared, hosts: &[Host], records: &[Value], findings: &mut Vec<Finding>) -> Value {
+        let Some(rules) = &prepared.rules else {
+            return json!({"status": "not_searched", "reason": "no YARA rules were given"});
+        };
         let rule_count = rules.iter().count();
-        let mut scanner = yara_x::Scanner::new(&rules);
+        if rule_count == 0 {
+            // Nothing was looked for: saying "no match" would claim a search that did not happen.
+            return json!({
+                "status": "not_searched",
+                "reason": if prepared.rejected.is_empty() { "the rule files hold no rule" } else { "no rule file compiled" },
+                "engine": "yara-x",
+                "rule_files": prepared.packs,
+                "rule_files_rejected": prepared.rejected,
+                "rules": 0,
+            });
+        }
+        let mut scanner = yara_x::Scanner::new(rules);
         scanner.set_timeout(TIMEOUT);
         let (mut scanned, mut timed_out, mut matches) = (0u64, 0u64, 0u64);
         for record in records.iter().filter(|r| r["content_read"] == true) {
@@ -150,15 +173,16 @@ mod enabled {
                 findings.push(finding);
             }
         }
-        Ok(json!({
+        json!({
             "status": if matches > 0 { "matched" } else { "searched_no_match" },
+            "partial": !prepared.rejected.is_empty(),
             "engine": "yara-x",
-            "rule_files": packs,
-            "rule_files_rejected": rejected,
+            "rule_files": prepared.packs,
+            "rule_files_rejected": prepared.rejected,
             "rules": rule_count,
             "files_scanned": scanned,
             "files_timed_out": timed_out,
             "findings": matches,
-        }))
+        })
     }
 }

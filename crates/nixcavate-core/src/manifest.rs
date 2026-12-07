@@ -41,6 +41,10 @@ pub struct HostEntry {
     /// without a zone may be off by the host's real offset.
     #[serde(default)]
     pub timezone_confidence: String,
+    /// What was wrong with the evidence this host was read from as a whole: an archive that
+    /// ends early, entries not kept. Empty when nothing was.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_warnings: Vec<String>,
     /// Output directory, relative to the manifest.
     pub output_dir: String,
 }

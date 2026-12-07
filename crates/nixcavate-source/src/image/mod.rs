@@ -29,6 +29,18 @@
 //! the root's body file under the mount point, instead of appearing as hosts of their own. The
 //! root keeps its own name (`p2`); a volume no fstab names stays separate.
 //!
+//! # One host across several images
+//!
+//! A machine acquired as one image per disk has its root on one image and volumes that the root
+//! mounts on others. When a root's fstab names a volume that its own image does not hold, the
+//! other images are looked at: the ones in the folder the evidence file is in, and the other
+//! inputs of the run. A volume there that the fstab names (a logical volume by `<vg>-<lv>`, any
+//! volume by filesystem uuid or label, a partition by its uuid or label) is read as part of this
+//! host, and its own image no longer lists it (`joined`, for the caller to take it out). A
+//! volume group named only by name is checked against the root's `etc/lvm/backup/<vg>` when
+//! that file exists: a group of the same name with another id is not joined. A name that
+//! several volumes answer to joins none of them.
+//!
 //! # Ownership and memory
 //!
 //! The volumes own a shared handle on the image reader, so the [`Image`] keeps every volume
@@ -81,6 +93,31 @@ type Listed = (Vec<Entry>, Image, Vec<String>);
 /// The volumes of the image behind a [`Source`], open for its lifetime.
 pub(crate) struct Image {
     volumes: Vec<Opened>,
+    /// Volumes of other image files that were read as part of a host of this one: the file,
+    /// and the volume's name in a listing of that file alone.
+    pub(crate) joined: Vec<(PathBuf, String)>,
+}
+
+/// Another image file, whose volumes a root of this one may mount.
+struct Disk {
+    file: PathBuf,
+    /// Its file name, made safe for a volume name and a note.
+    label: String,
+    reader: Shared,
+    parts: Vec<Partition>,
+}
+
+/// A volume of another image that a mount may name.
+struct Offer {
+    /// Its name here, and in a listing of its own image.
+    name: String,
+    own: String,
+    /// The images it lies on, as indexes of the disks.
+    files: Vec<usize>,
+    slice: Part,
+    ident: graft::Ident,
+    /// Key and name of its volume group, when it is a logical volume.
+    group: Option<(String, String)>,
 }
 
 impl Image {
@@ -285,7 +322,7 @@ impl btrfs::Decompress for Codecs {
 
 /// Lists `path` when it is a disk image; `Ok(None)` when it is not one (so the caller can try
 /// archives). A file that starts like an archive is never an image. Body files go to `scratch`.
-pub(crate) fn open(path: &Path, scratch: &Path) -> io::Result<Option<Listed>> {
+pub(crate) fn open(path: &Path, scratch: &Path, others: &[PathBuf]) -> io::Result<Option<Listed>> {
     let mut head = [0u8; 512];
     let read = File::open(path)?.read(&mut head)?;
     let head = &head[..read];
@@ -323,14 +360,59 @@ pub(crate) fn open(path: &Path, scratch: &Path) -> io::Result<Option<Listed>> {
     }
     let mut sibling_notes = Vec::new();
     let extra = sibling_members(path, &reader, &parts, &mut sibling_notes);
-    let (entries, image, mut notes) = build(reader, parts, &open_volumes, extra, scratch)?;
+    let disks = || other_disks(path, others);
+    let (entries, image, mut notes) = build(reader, parts, &open_volumes, extra, &disks, scratch)?;
     notes.splice(0..0, sibling_notes);
     notes.splice(0..0, segments);
     Ok(Some((entries, image, notes)))
 }
 
-/// Files beside an image that are examined for the other members of its RAID arrays.
+/// Files beside an image that are examined for the other members of its RAID arrays and for
+/// volumes its system mounts, and inputs of the run that are examined for the latter.
 const MAX_SIBLINGS: usize = 32;
+const MAX_OTHERS: usize = 64;
+
+/// The regular files in the folder `path` is in, without `path` itself and the later segments
+/// of split images, in name order: at most [`MAX_SIBLINGS`]. A link is never followed, and the
+/// names are listed by the directory, never taken from the evidence.
+fn sibling_files(path: &Path) -> Vec<PathBuf> {
+    let dir = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let Ok(listing) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut files: Vec<PathBuf> = listing
+        .flatten()
+        .filter(|item| item.file_type().is_ok_and(|kind| kind.is_file()))
+        .map(|item| item.path())
+        .filter(|file| file.file_name() != path.file_name() && !later_segment(file))
+        .collect();
+    files.sort();
+    files.truncate(MAX_SIBLINGS);
+    files
+}
+
+/// The other images a root of `path` may mount volumes from: the files beside it, and the
+/// other inputs of the run (`others`, wherever they are). All are opened read-only.
+fn other_disks(path: &Path, others: &[PathBuf]) -> Vec<Disk> {
+    let same = |a: &Path, b: &Path| a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b);
+    let mut files = sibling_files(path);
+    for other in others.iter().take(MAX_OTHERS) {
+        let regular = std::fs::symlink_metadata(other).is_ok_and(|meta| meta.is_file());
+        if regular && !later_segment(other) && !same(other, path) && !files.iter().any(|f| same(f, other)) {
+            files.push(other.clone());
+        }
+    }
+    files
+        .into_iter()
+        .filter_map(|file| {
+            let reader = sibling_reader(&file)?;
+            let parts = partitions::scan(&reader);
+            let label = md::clean(&file.file_name().unwrap_or_default().to_string_lossy(), 64);
+            (!parts.is_empty()).then_some(Disk { file, label, reader, parts })
+        })
+        .collect()
+}
 
 /// A software RAID member of `reader`'s partitions.
 fn local_members(reader: &Shared, parts: &[Partition]) -> Vec<md::Member> {
@@ -354,20 +436,8 @@ fn sibling_members(path: &Path, reader: &Shared, parts: &[Partition], notes: &mu
     if wanted.is_empty() {
         return Vec::new();
     }
-    let dir = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
-    let Ok(listing) = std::fs::read_dir(dir) else { return Vec::new() };
-    let mut files: Vec<PathBuf> = listing
-        .flatten()
-        .filter(|item| item.file_type().is_ok_and(|kind| kind.is_file()))
-        .map(|item| item.path())
-        .filter(|file| file.file_name() != path.file_name() && !later_segment(file))
-        .collect();
-    files.sort();
     let (mut members, mut used) = (Vec::new(), Vec::new());
-    for file in files.into_iter().take(MAX_SIBLINGS) {
+    for file in sibling_files(path) {
         let name = md::clean(&file.file_name().unwrap_or_default().to_string_lossy(), 64);
         let Some(other) = sibling_reader(&file) else { continue };
         let before = members.len();
@@ -423,12 +493,14 @@ fn sibling_reader(file: &Path) -> Option<Shared> {
 }
 
 /// Opens every partition's volumes, walks them and returns the entries, the open volumes and
-/// the warnings. `extra` are RAID members from other images.
+/// the warnings. `extra` are RAID members from other images; `others` gives the other images,
+/// and is asked only when a root mounts something this image does not hold.
 fn build(
     reader: Shared,
     parts: Vec<Partition>,
     open: &dyn Fn(Part) -> Vec<Opened>,
     extra: Vec<md::Member>,
+    others: &dyn Fn() -> Vec<Disk>,
     scratch: &Path,
 ) -> io::Result<Listed> {
     let mut listed: Vec<graft::Listed> = Vec::new();
@@ -509,8 +581,11 @@ fn build(
         }
         add_volumes(&array.name, opened, ident, scratch, &mut listed, &mut volumes, &mut notes)?;
     }
+    let local_pvs = physical.clone();
+    let mut local_lvs = std::collections::HashSet::new();
     if !physical.is_empty() {
         let (logical, lvm_notes) = lvm::open(physical);
+        local_lvs.extend(logical.iter().map(|lv| (lv.group.clone(), lv.plain.clone())));
         notes.extend(lvm_notes);
         if logical.is_empty() {
             let why = format!("{}, no logical volume could be read", partitions::LVM_REASON);
@@ -537,8 +612,160 @@ fn build(
         };
         return Err(io::Error::other(format!("no readable filesystem in the image: {}{more}", skipped.join(", "))));
     }
+    let wanted = graft::unanswered(&listed, &volumes);
+    let mut joined = Vec::new();
+    if !wanted.is_empty() {
+        let disks = others();
+        if !disks.is_empty() {
+            let mut place = Place { open, scratch, listed: &mut listed, volumes: &mut volumes, notes: &mut notes };
+            joined = join(wanted, local_pvs, &local_lvs, &disks, &mut place)?;
+        }
+    }
     let entries = graft::compose(listed, &volumes, scratch, &mut notes)?;
-    Ok((entries, Image { volumes }, notes))
+    Ok((entries, Image { volumes, joined }, notes))
+}
+
+/// Where the volumes of an image are collected as they are opened.
+struct Place<'a> {
+    open: &'a dyn Fn(Part) -> Vec<Opened>,
+    scratch: &'a Path,
+    listed: &'a mut Vec<graft::Listed>,
+    volumes: &'a mut Vec<Opened>,
+    notes: &'a mut Vec<String>,
+}
+
+/// Adds the volumes of the other images `disks` that the mounts `wanted` (a root, and a device
+/// of its fstab that no volume here answers to) name, and returns them as the file and the name
+/// each has in a listing of that file alone. `local_pvs` are this image's physical volumes, so
+/// that a volume group spread over several disks is whole; `local_lvs` are the logical volumes
+/// already read from them.
+fn join(
+    wanted: Vec<(usize, String)>,
+    local_pvs: Vec<(usize, Part)>,
+    local_lvs: &std::collections::HashSet<(String, String)>,
+    disks: &[Disk],
+    place: &mut Place,
+) -> io::Result<Vec<(PathBuf, String)>> {
+    let mut offers = Vec::new();
+    let mut pvs = local_pvs;
+    // The volume group of each physical volume of the other images, and the image it is on.
+    let mut groups: Vec<(String, usize)> = Vec::new();
+    for (nth, disk) in disks.iter().enumerate() {
+        for part in &disk.parts {
+            let slice = Slice { inner: disk.reader.clone(), start: part.start, len: part.len };
+            match part.unsupported {
+                Some(partitions::LVM_REASON) => {
+                    if let Some(key) = lvm::group_of(&slice) {
+                        groups.push((key, nth));
+                    }
+                    pvs.push((2000 + pvs.len(), slice));
+                }
+                Some(_) => {}
+                None => {
+                    // No partition number: a device name says nothing about which disk is meant.
+                    let mut ident = identify(&slice);
+                    (ident.partuuid, ident.partlabel) = (part.partuuid.clone(), part.partlabel.clone());
+                    let (name, own) = (format!("{}-p{}", disk.label, part.index), format!("p{}", part.index));
+                    offers.push(Offer { name, own, files: vec![nth], slice, ident, group: None });
+                }
+            }
+        }
+    }
+    // What these notes say is said by each image's own listing.
+    let (pool, _) = lvm::open(pvs);
+    for lv in pool {
+        let mut files: Vec<usize> = groups.iter().filter(|(key, _)| *key == lv.group).map(|(_, nth)| *nth).collect();
+        files.dedup();
+        if files.is_empty() || local_lvs.contains(&(lv.group.clone(), lv.plain.clone())) {
+            continue;
+        }
+        let slice = Slice { inner: lv.reader, start: 0, len: lv.len };
+        let mut ident = identify(&slice);
+        ident.lv = Some(lv.plain.clone());
+        let group = Some((lv.group, lv.group_name));
+        offers.push(Offer { name: lv.plain.clone(), own: lv.plain, files, slice, ident, group });
+    }
+    let labels = |files: &[usize]| files.iter().map(|nth| disks[*nth].label.as_str()).collect::<Vec<_>>().join(" and ");
+    let (mut taken, mut joined, mut said) = (vec![false; offers.len()], Vec::new(), Vec::new());
+    for (root, spec) in wanted {
+        let hits: Vec<usize> =
+            (0..offers.len()).filter(|&i| !taken[i] && graft::answers(&spec, &offers[i].ident)).collect();
+        let root_name = place.listed[root].name.clone();
+        let &[hit] = &hits[..] else {
+            if hits.len() > 1 {
+                let found: Vec<String> =
+                    hits.iter().map(|&i| format!("{} in {}", offers[i].own, labels(&offers[i].files))).collect();
+                place.notes.push(format!(
+                    "{root_name}: its fstab mounts {spec}, which {} volumes of the other images answer to ({}): \
+                     none was joined, because nothing says which one is this system's",
+                    hits.len(),
+                    found.join(", ")
+                ));
+            }
+            continue;
+        };
+        let offer = &offers[hit];
+        // A volume group is named in an fstab by its name alone, and names repeat (`vg00`,
+        // `rootvg`): the system's own backup of the group's metadata says which one it has.
+        let mut by_name = false;
+        if let Some((key, group_name)) = &offer.group {
+            let named = graft::Ident { lv: offer.ident.lv.clone(), ..graft::Ident::default() };
+            if graft::answers(&spec, &named) {
+                match backup_key(place.listed, place.volumes, root, group_name) {
+                    Some(held) if held != *key => {
+                        place.notes.push(format!(
+                            "{root_name}: its fstab mounts {spec}, and {} holds a volume group of that name, but not \
+                             the one this system's etc/lvm/backup describes: it was not joined",
+                            labels(&offer.files)
+                        ));
+                        continue;
+                    }
+                    Some(_) => {}
+                    None => by_name = true,
+                }
+            }
+        }
+        let opened = (place.open)(offer.slice.clone());
+        if opened.is_empty() {
+            continue;
+        }
+        let mut name = offer.name.clone();
+        let mut n = 2;
+        while place.listed.iter().any(|v| v.name == name) {
+            name = format!("{}_{n}", offer.name);
+            n += 1;
+        }
+        let before = (place.listed.len(), place.volumes.len());
+        add_volumes(&name, opened, offer.ident.clone(), place.scratch, place.listed, place.volumes, place.notes)?;
+        // A volume with an fstab of its own is another system's root, never a part of this one.
+        if place.listed[before.0..].iter().any(|v| v.fstab.is_some()) {
+            place.listed.truncate(before.0);
+            place.volumes.truncate(before.1);
+            continue;
+        }
+        taken[hit] = true;
+        joined.extend(offer.files.iter().map(|nth| (disks[*nth].file.clone(), offer.own.clone())));
+        let how = if by_name { ", matched by its name only" } else { "" };
+        said.push(format!("{name} from {}{how}", labels(&offer.files)));
+    }
+    if !said.is_empty() {
+        place.notes.push(format!(
+            "volumes that this system mounts were read from other images, as part of it: {}",
+            said.join("; ")
+        ));
+    }
+    Ok(joined)
+}
+
+/// What identifies the volume group `group` in the backup of its metadata that the root
+/// `listed[root]` keeps, when it keeps one.
+fn backup_key(listed: &[graft::Listed], volumes: &[Opened], root: usize, group: &str) -> Option<String> {
+    const MAX_BACKUP: u64 = 1 << 20;
+    let path = format!("{}/[root]/etc/lvm/backup/{group}", listed.get(root)?.name);
+    let entry = listed[root].entries.iter().find(|e| e.path == path)?;
+    let Store::Volume { volume, inode, .. } = entry.store else { return None };
+    let bytes = read_all(&**volumes.get(volume)?, inode, entry.size.min(MAX_BACKUP), MAX_BACKUP).ok()?;
+    lvm::key_of(&bytes)
 }
 
 /// The filesystem uuid and label of the volume at the start of `slice`.
@@ -779,12 +1006,34 @@ impl Source {
     /// A source over an image reader with an injected volume opener, for tests.
     #[cfg(test)]
     pub(crate) fn from_image(path: &Path, reader: Shared, open: &dyn Fn(Part) -> Vec<Opened>) -> io::Result<Source> {
+        Source::from_images(path, reader, open, Vec::new())
+    }
+
+    /// The same, with other images beside it: each a file name and a reader.
+    #[cfg(test)]
+    pub(crate) fn from_images(
+        path: &Path,
+        reader: Shared,
+        open: &dyn Fn(Part) -> Vec<Opened>,
+        beside: Vec<(&str, Shared)>,
+    ) -> io::Result<Source> {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static SOURCES: AtomicUsize = AtomicUsize::new(0);
         let n = SOURCES.fetch_add(1, Ordering::Relaxed);
-        let scratch = std::env::temp_dir().join(format!("nixcavate-image-test-{}-{n}", std::process::id()));
+        let scratch = std::env::temp_dir().join(format!("nixcavate-images-test-{}-{n}", std::process::id()));
         let parts = partitions::scan(&reader);
-        let (entries, image, mut warnings) = build(reader, parts, open, Vec::new(), &scratch)?;
+        let disks = || {
+            beside
+                .iter()
+                .map(|(name, reader)| Disk {
+                    file: PathBuf::from(name),
+                    label: name.to_string(),
+                    reader: reader.clone(),
+                    parts: partitions::scan(reader),
+                })
+                .collect()
+        };
+        let (entries, image, mut warnings) = build(reader, parts, open, Vec::new(), &disks, &scratch)?;
         let mut source = Source::from_entries(path, entries, None);
         source.image = Some(image);
         warnings.append(&mut source.warnings);
@@ -1186,7 +1435,7 @@ mod tests {
         zip.resize(8192, 0);
         zip[1080..1082].copy_from_slice(&[0x53, 0xef]);
         std::fs::write(dir.join("z.zip"), &zip).unwrap();
-        assert!(!matches!(open(&dir.join("z.zip"), &dir), Ok(Some(_))));
+        assert!(!matches!(open(&dir.join("z.zip"), &dir, &[]), Ok(Some(_))));
         let _ = std::fs::remove_dir_all(dir);
     }
 

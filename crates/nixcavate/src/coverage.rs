@@ -102,7 +102,7 @@ pub enum Weight {
 #[derive(Serialize)]
 pub struct Gap {
     pub weight: Weight,
-    /// `zone_assumed`, `zone_medium_confidence`, `family_not_collected`, `begins_after_period_start`,
+    /// `evidence_incomplete`, `zone_assumed`, `zone_medium_confidence`, `family_not_collected`, `begins_after_period_start`,
     /// `ends_before_period_end`, `outside_period`, `unsupported_input`, `failed_input`, `empty_input`,
     /// `history_without_times`.
     pub kind: &'static str,
@@ -234,6 +234,17 @@ fn gaps(host: &HostEntry, artifacts: &[ArtifactCoverage], tasks: &[&TaskEntry]) 
     let mut gap = |weight, kind, artifact: &str, detail: String| {
         gaps.push(Gap { weight, kind, artifact: artifact.to_string(), detail })
     };
+    // Evidence that is not whole: nothing after the damage was seen by any parser or detector.
+    // Other warnings of the source (a partition that is not a filesystem, a volume read from
+    // another image) are in the manifest: they are not evidence that went missing.
+    for warning in &host.source_warnings {
+        if warning.contains("ends early") {
+            let detail = format!("{warning}. No finding and no \"not collected\" below can speak for the missing part");
+            gap(Weight::High, "evidence_incomplete", "", detail);
+        } else if warning.contains("were not kept") {
+            gap(Weight::Medium, "evidence_incomplete", "", warning.clone());
+        }
+    }
     if host.zone_assumed() {
         gap(
             Weight::High,
@@ -307,6 +318,32 @@ fn gaps(host: &HostEntry, artifacts: &[ArtifactCoverage], tasks: &[&TaskEntry]) 
             );
         }
     }
+    // Thirty daily files of one unsupported version are one gap, not thirty.
+    let mut unread: BTreeMap<(&str, &str), Vec<&TaskEntry>> = BTreeMap::new();
+    for task in tasks.iter().filter(|t| t.status == Status::Skipped && t.input_bytes > 0) {
+        let why = task.error.as_deref().unwrap_or("no reason given");
+        unread.entry((task.artifact.as_str(), why)).or_default().push(task);
+    }
+    for ((artifact, why), files) in unread {
+        let written = |task: &TaskEntry| task.input_modified.clone().unwrap_or_else(|| "unknown".into());
+        let detail = match files.as_slice() {
+            [one] => format!("{}: {why} ({} bytes, last written {})", one.input, one.input_bytes, written(one)),
+            many => {
+                let bytes: u64 = many.iter().map(|t| t.input_bytes).sum();
+                let (first, last) = (many.iter().map(|t| written(t)).min(), many.iter().map(|t| written(t)).max());
+                let names: Vec<&str> = many.iter().take(3).map(|t| t.input.as_str()).collect();
+                format!(
+                    "{} files not read: {why} ({bytes} bytes in all, last written {} to {}; {}{})",
+                    many.len(),
+                    first.unwrap_or_default(),
+                    last.unwrap_or_default(),
+                    names.join(", "),
+                    if many.len() > names.len() { ", ..." } else { "" }
+                )
+            }
+        };
+        gap(Weight::Medium, "unsupported_input", artifact, detail);
+    }
     for task in tasks {
         let written = task.input_modified.as_deref().unwrap_or("unknown");
         let why = task.error.as_deref().unwrap_or("no reason given");
@@ -317,12 +354,7 @@ fn gaps(host: &HostEntry, artifacts: &[ArtifactCoverage], tasks: &[&TaskEntry]) 
                 &task.artifact,
                 format!("{}: {why} ({} bytes, last written {written})", task.input, task.input_bytes),
             ),
-            Status::Skipped if task.input_bytes > 0 => gap(
-                Weight::Medium,
-                "unsupported_input",
-                &task.artifact,
-                format!("{}: {why} ({} bytes, last written {written})", task.input, task.input_bytes),
-            ),
+            Status::Skipped if task.input_bytes > 0 => {}
             Status::Skipped => {
                 // An empty log or history may be one that was truncated or cleared.
                 let category = nixcavate_artifacts::find(&task.artifact).map(|a| a.category.as_str());
@@ -492,10 +524,24 @@ mod tests {
                 timezone_name: "UTC".into(),
                 timezone_source: zone_source.into(),
                 timezone_confidence: if zone_source == "assumed" { "low" } else { "high" }.into(),
+                source_warnings: Vec::new(),
                 output_dir: "web01".into(),
             }],
             tasks,
         }
+    }
+
+    #[test]
+    fn files_unread_for_one_reason_are_one_gap() {
+        let tasks = (0..30).map(|_| task("sysstat", Status::Skipped, 4096, None)).collect();
+        let coverage = build(&manifest("evidence_zone_data", tasks), period());
+        let unread: Vec<&Gap> = coverage.hosts[0].gaps.iter().filter(|g| g.kind == "unsupported_input").collect();
+        assert_eq!(unread.len(), 1);
+        assert!(
+            unread[0].detail.starts_with("30 files not read: unsupported sysstat file version (122880 bytes in all"),
+            "{}",
+            unread[0].detail
+        );
     }
 
     fn period() -> Period {

@@ -20,7 +20,7 @@ use nixcavate_source::{Entry, Host};
 use regex::bytes::Regex;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
@@ -425,6 +425,8 @@ pub struct Summary {
     /// One record per file examined or listed, in path order within each host.
     pub records: Vec<Value>,
     pub examined: u64,
+    /// Files read and then left out of `records`: configuration with no credential material.
+    pub read_not_listed: u64,
     pub bytes_read: u64,
     /// Wanted files whose content was not read (over a budget, or dropped while streaming).
     pub not_read: u64,
@@ -433,7 +435,8 @@ pub struct Summary {
 
 /// Triages every wanted file of every host.
 pub fn run(hosts: &[Host], selected: &dyn Fn(usize) -> bool, budget: &Budget, iocs: &Iocs) -> Summary {
-    let mut summary = Summary { records: Vec::new(), examined: 0, bytes_read: 0, not_read: 0, not_read_bytes: 0 };
+    let mut summary =
+        Summary { records: Vec::new(), examined: 0, read_not_listed: 0, bytes_read: 0, not_read: 0, not_read_bytes: 0 };
     for (_, host) in hosts.iter().enumerate().filter(|(index, _)| selected(*index)) {
         for entry in host.entries() {
             if entry.link.is_some() || entry.mode & 0o170000 != 0 && entry.mode & 0o170000 != 0o100000 {
@@ -471,6 +474,7 @@ pub fn run(hosts: &[Host], selected: &dyn Fn(usize) -> bool, budget: &Budget, io
             let empty = record["credential_material"].as_array().is_none_or(Vec::is_empty)
                 && record["indicators"].as_array().is_none_or(Vec::is_empty);
             if place == Place::Config && empty {
+                summary.read_not_listed += u64::from(data.is_some());
                 continue;
             }
             summary.records.push(record);
@@ -488,7 +492,56 @@ fn list(record: &Value, field: &str) -> Vec<String> {
 
 /// The findings one triage record supports. The evidence of each is the record, which holds
 /// no file content.
-pub fn findings(record: &Value) -> Vec<Finding> {
+/// The directory a temporary file's tree hangs from: `/tmp/build-1` for `/tmp/build-1/lib/x.so`.
+fn tree_of(path: &str) -> Option<&str> {
+    let below = ["/tmp/", "/var/tmp/", "/dev/shm/"]
+        .iter()
+        .find_map(|root| path.strip_prefix(root).map(|rest| (root.len(), rest)));
+    let (root, rest) = below?;
+    let (first, _) = rest.split_once('/')?;
+    Some(&path[..root + first.len()])
+}
+
+/// True for a shared library that nothing else singles out: by its name (`.so`, `.so.1`), not
+/// hidden, not setuid, with no network endpoint or capability in its strings, no indicator.
+fn plain_library(record: &Value) -> bool {
+    let name = record["path"].as_str().unwrap_or("").rsplit('/').next().unwrap_or("");
+    let library = name.ends_with(".so")
+        || name.split_once(".so.").is_some_and(|(_, version)| version.bytes().all(|b| b.is_ascii_digit() || b == b'.'));
+    let empty = |field: &str| record[field].as_array().is_none_or(Vec::is_empty);
+    // A library names the site of its project; an address written as numbers is another matter.
+    let numeric = |endpoint: &Value| {
+        let text = endpoint.as_str().unwrap_or("");
+        let host = text.split_once("://").map_or(text, |(_, rest)| rest);
+        host.starts_with(|c: char| c.is_ascii_digit() || c == '[')
+    };
+    let addresses = record["endpoints"].as_array().is_some_and(|list| list.iter().any(numeric));
+    library
+        && record["kind"] == "elf"
+        && record["hidden"] != true
+        && record["setuid"] != true
+        && record["setgid"] != true
+        && empty("capabilities")
+        && !addresses
+        && empty("indicators")
+}
+
+/// How many plain shared libraries each temporary tree of each host holds. A tree with many is
+/// an unpacked package or a runtime's cache, and its libraries are not each a lead.
+pub fn library_trees(records: &[Value]) -> HashMap<(String, String), usize> {
+    let mut trees = HashMap::new();
+    for record in records.iter().filter(|r| r["place"] == "temporary-directory" && plain_library(r)) {
+        if let Some(tree) = tree_of(record["path"].as_str().unwrap_or("")) {
+            *trees.entry((record["host"].as_str().unwrap_or("").to_string(), tree.to_string())).or_default() += 1;
+        }
+    }
+    trees
+}
+
+/// A tree holds at least this many plain libraries before they are taken for a package.
+const LIBRARY_TREE: usize = 4;
+
+pub fn findings(record: &Value, trees: &HashMap<(String, String), usize>) -> Vec<Finding> {
     let mut out = Vec::new();
     let text = |field: &str| record[field].as_str().unwrap_or("");
     let (kind, place, path) = (text("kind"), text("place"), text("path"));
@@ -545,10 +598,25 @@ pub fn findings(record: &Value) -> Vec<Finding> {
         );
     }
     if temp && matches!(kind, "elf" | "pe" | "mach-o") {
+        // A library among many in one tree is part of an unpacked package; one on its own may
+        // be there to be preloaded; a program, or anything with a further signal, is a lead.
+        let tree = tree_of(path).filter(|_| plain_library(record));
+        let siblings = tree
+            .and_then(|tree| trees.get(&(text("host").to_string(), tree.to_string())).map(|n| (tree, *n)))
+            .filter(|(_, n)| *n >= LIBRARY_TREE);
+        let (level, confidence, what) = match (siblings, plain_library(record)) {
+            (Some((tree, n)), _) => (
+                Level::Low,
+                Confidence::Low,
+                format!("shared library, one of {n} under {tree} with nothing else to single them out (an unpacked package or a runtime's cache, most likely)"),
+            ),
+            (None, true) => (Level::Medium, Confidence::Low, "shared library on its own".to_string()),
+            (None, false) => (Level::High, Confidence::Medium, "program".to_string()),
+        };
         make(
-            "file-program-in-temporary-directory", Level::High, Confidence::Medium, "T1105", "Command and Control", "download-execute",
+            "file-program-in-temporary-directory", level, confidence, "T1105", "Command and Control", "download-execute",
             "Program in a temporary directory",
-            format!("{path} is a {kind} program (SHA-256 {hash}){extra}"),
+            format!("{path} is a {kind} {what} (SHA-256 {hash}){extra}"),
             "Look the hash up; find what wrote the file (download commands, web requests at its modification time) and whether it ran (audit, process accounting, process listings)",
         );
     }
@@ -853,7 +921,9 @@ mod tests {
         let class_record = &summary.records[2];
         assert_eq!((class_record["kind"].as_str(), class_record["host"].as_str()), (Some("java-class"), Some("web01")));
         assert_eq!(class_record["sha256"].as_str().map(str::len), Some(64));
-        let ids = |record: &Value| findings(record).iter().map(|f| (f.id.clone(), f.severity)).collect::<Vec<_>>();
+        let ids = |record: &Value| {
+            findings(record, &HashMap::new()).iter().map(|f| (f.id.clone(), f.severity)).collect::<Vec<_>>()
+        };
         assert_eq!(ids(class_record), [("file-java-code-in-temporary-directory".to_string(), Level::High)]);
         let script = &summary.records[1];
         assert_eq!(script["shebang"], "/bin/bash");
@@ -866,7 +936,7 @@ mod tests {
             ]
         );
         assert!(ids(&summary.records[3]).is_empty(), "plain text in /tmp is listed, not a finding");
-        let roast_findings = findings(&summary.records[0]);
+        let roast_findings = findings(&summary.records[0], &HashMap::new());
         assert_eq!(roast_findings[0].id, "secret-kerberos-ticket-hashes");
         assert!(
             roast_findings[0].reasoning.contains("1 service-ticket hashes (aes256-cts-hmac-sha1-96: 1)"),
@@ -879,6 +949,32 @@ mod tests {
         let csv = String::from_utf8(hashes_csv(&summary.records)).unwrap();
         assert_eq!(csv.lines().count(), 5);
         assert!(csv.lines().nth(3).unwrap().starts_with("web01,/tmp/ReadStore.class,"));
+    }
+
+    #[test]
+    fn libraries_in_a_temporary_tree_are_rated_by_what_is_around_them() {
+        let file = |path: &str| {
+            json!({"host":"web01","artifact":ARTIFACT,"path":path,"place":"temporary-directory","kind":"elf","sha256":"00",
+                   "hidden":false,"setuid":false,"setgid":false,"capabilities":[],"endpoints":[],"indicators":[]})
+        };
+        let mut records: Vec<Value> =
+            (0..6).map(|n| file(&format!("/tmp/pkg-root/usr/lib64/libpart{n}.so.1.{n}"))).collect();
+        records[0]["endpoints"] = json!(["http://www.project.example/"]);
+        records.push(file("/tmp/.cache/libhook.so"));
+        records.push(file("/tmp/pkg-root/usr/bin/tool"));
+        let mut odd = file("/tmp/pkg-root/usr/lib64/libodd.so");
+        odd["endpoints"] = json!(["203.0.113.9:4444"]);
+        records.push(odd);
+        let trees = library_trees(&records);
+        assert_eq!(trees.get(&("web01".to_string(), "/tmp/pkg-root".to_string())), Some(&6));
+        let level = |record: &Value| findings(record, &trees)[0].severity;
+        assert!(records[..6].iter().all(|r| level(r) == Level::Low));
+        assert!(findings(&records[0], &trees)[0].reasoning.contains("one of 6 under /tmp/pkg-root"));
+        // A library on its own, a program, and a library that names an endpoint stay leads.
+        assert_eq!(
+            (level(&records[6]), level(&records[7]), level(&records[8])),
+            (Level::Medium, Level::High, Level::High)
+        );
     }
 
     #[test]
@@ -899,6 +995,6 @@ mod tests {
         assert_eq!(read, [("/tmp/a.bin", false), ("/tmp/b.sh", true), ("/tmp/c.sh", false)]);
         assert_eq!((summary.examined, summary.not_read, summary.not_read_bytes), (1, 2, 5013));
         assert!(summary.records[0]["sha256"].is_null());
-        assert!(findings(&summary.records[0]).is_empty());
+        assert!(findings(&summary.records[0], &HashMap::new()).is_empty());
     }
 }

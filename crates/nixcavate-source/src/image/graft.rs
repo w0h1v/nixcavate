@@ -288,6 +288,36 @@ fn resolve(spec: &str, volumes: &[Listed], root_disk: Option<&str>) -> Option<us
     }
 }
 
+/// The mounts of every root that name no volume here: the root's place in `listed`, and the
+/// device as the fstab writes it. Such a volume may be on another disk of the machine.
+pub(super) fn unanswered(listed: &[Listed], volumes: &[Opened]) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    for (root, volume) in listed.iter().enumerate() {
+        let Some((inode, size)) = volume.fstab else { continue };
+        let Some(text) = volumes.get(volume.volume).and_then(|v| read_fstab(v, inode, size)) else { continue };
+        let (mounts, _) = parse(&text);
+        let root_disk = mounts
+            .iter()
+            .find(|m| m.point.is_empty())
+            .and_then(|m| disk_and_number(&m.spec))
+            .map(|(d, _)| d.to_string());
+        for mount in mounts {
+            if !mount.point.is_empty() && resolve(&mount.spec, listed, root_disk.as_deref()).is_none() {
+                out.push((root, mount.spec));
+            }
+        }
+    }
+    out
+}
+
+/// True when the device `spec` of an fstab names the volume that `ident` describes. A plain
+/// device name (`/dev/sdb1`) never does: it says nothing about which disk is meant.
+pub(super) fn answers(spec: &str, ident: &Ident) -> bool {
+    let one =
+        [Listed { name: String::new(), volume: 0, entries: Vec::new(), body: None, fstab: None, ident: ident.clone() }];
+    resolve(spec, &one, None) == Some(0)
+}
+
 /// Parses `data` as an fstab and resolves every device against volumes that exist only by name,
 /// for the fuzz target: no input may panic.
 pub(super) fn fuzz(data: &[u8]) {

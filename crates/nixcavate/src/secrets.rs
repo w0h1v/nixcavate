@@ -39,13 +39,60 @@ fn lossy(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).chars().filter(|c| !c.is_control()).take(200).collect()
 }
 
+/// One line of a ticket-request log that separates its fields with `|` and starts with a tag
+/// (`TGS_AES|requester|service|account|etype=18|...`, `TGSERR|requester|service|account|7(S_PRINCIPAL_UNKNOWN)`):
+/// the form custom roasting tools write, where hashcat's `$krb5tgs$` never appears.
+enum Piped<'a> {
+    Ticket { asrep: bool, service: &'a str, account: &'a str, etype: &'a str, material: &'a str },
+    Error(String),
+    Other,
+}
+
+fn piped(line: &[u8]) -> Option<Piped<'_>> {
+    let text = std::str::from_utf8(line).ok()?.trim();
+    let fields: Vec<&str> = text.split('|').map(str::trim).collect();
+    let tag = *fields.first()?;
+    let tagged = !tag.is_empty() && tag.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+    let asrep = tag.starts_with("AS");
+    if fields.len() < 3 || !tagged || !(tag.starts_with("TGS") || tag.starts_with("TGT") || asrep) {
+        return None;
+    }
+    if tag.contains("ERR") {
+        let last = fields.last().copied().unwrap_or("");
+        let name = last.split_once('(').and_then(|(_, rest)| rest.split_once(')')).map(|(name, _)| name).unwrap_or("");
+        let named = !name.is_empty() && name.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+        return Some(Piped::Error(match name {
+            _ if !named => "other".into(),
+            _ if name.starts_with("KDC_ERR_") || name.starts_with("KRB_") => name.to_string(),
+            _ => format!("KDC_ERR_{name}"),
+        }));
+    }
+    let etype = fields.iter().find_map(|f| f.strip_prefix("etype="));
+    let material = fields
+        .iter()
+        .copied()
+        .filter(|f| f.len() >= 32 && f.bytes().all(|b| b.is_ascii_hexdigit()))
+        .max_by_key(|f| f.len());
+    match (etype, material) {
+        (Some(etype), Some(material)) if etype.bytes().all(|b| b.is_ascii_digit()) => Some(Piped::Ticket {
+            asrep,
+            service: if asrep { "" } else { fields.get(2).copied().unwrap_or("") },
+            account: fields.get(if asrep { 1 } else { 3 }).copied().unwrap_or(""),
+            etype,
+            material,
+        }),
+        _ => Some(Piped::Other),
+    }
+}
+
 /// Kerberos service tickets and AS-REP replies in hashcat and John formats, with the error
 /// lines of the tool that wrote them: what a roasting attempt got, and how often it failed.
 fn kerberos(data: &[u8], out: &mut Vec<Value>) {
     let has_hash = memchr::memmem::find(data, b"$krb5").is_some();
     let has_error =
         memchr::memmem::find(data, b"KDC_ERR_").is_some() || memchr::memmem::find(data, b"KRB_AP_ERR_").is_some();
-    if !has_hash && !has_error {
+    let has_piped = memchr::memmem::find(data, b"|etype=").is_some() || memchr::memmem::find(data, b"ERR|").is_some();
+    if !has_hash && !has_error && !has_piped {
         return;
     }
     let (mut tgs, mut asrep) = (BTreeMap::<String, u64>::new(), BTreeMap::<String, u64>::new());
@@ -87,6 +134,32 @@ fn kerberos(data: &[u8], out: &mut Vec<Value>) {
                 }));
             }
             continue;
+        }
+        match if has_piped { piped(line) } else { None } {
+            Some(Piped::Ticket { asrep: is_asrep, service, account, etype, material }) => {
+                *if is_asrep { &mut asrep } else { &mut tgs }.entry(etype.to_string()).or_default() += 1;
+                if listed < 50 {
+                    listed += 1;
+                    out.push(json!({
+                        "type": if is_asrep { "kerberos-asrep-hash" } else { "kerberos-service-ticket-hash" },
+                        "line": index as u64 + 1,
+                        "account": lossy(account.as_bytes()),
+                        "realm": "",
+                        "service": lossy(service.as_bytes()),
+                        "encryption_type": etype_name(etype),
+                        "etype": etype,
+                        "fingerprint": fingerprint(material.as_bytes()),
+                    }));
+                }
+                continue;
+            }
+            Some(Piped::Error(code)) => {
+                error_lines += 1;
+                *errors.entry(code).or_default() += 1;
+                continue;
+            }
+            Some(Piped::Other) => continue,
+            None => {}
         }
         let lower = line.to_ascii_lowercase();
         let failed = [&b"kdc_err_"[..], b"krb_ap_err_", b"[-]", b"error", b"exception", b"traceback", b"failed"]
@@ -587,6 +660,34 @@ mod tests {
         );
         assert_eq!(rc4[0]["service"], "MSSQLSvc/db01.corp.example:1433");
         assert!(scan("/var/log/app.log", b"error: disk full\nfailed to start\n").is_empty());
+    }
+
+    #[test]
+    fn a_piped_ticket_request_log_is_counted_not_copied() {
+        let material = "5e".repeat(600);
+        let mut text = String::from("TGT_OK|svc-query|sessionkeytype=18\n");
+        text.push_str(&format!("TGS_AES|svc-query|kadmin/changepw|krbtgt|etype=18|{}|{material}\n", "ab".repeat(12)));
+        for n in 0..60 {
+            text.push_str(&format!("TGSERR|svc-query|HTTP/app{n}.corp.example|svc-web{n}|14(ETYPE_NOSUPP) \n"));
+        }
+        for n in 0..35 {
+            text.push_str(&format!(
+                "TGSERR|svc-query|MSSQLSvc/db{n}.corp.example:1433|svc-sql|7(S_PRINCIPAL_UNKNOWN)\n"
+            ));
+        }
+        let found = scan("/tmp/tgs1.txt", text.as_bytes());
+        assert_eq!(kinds(&found), ["kerberos-service-ticket-hash", "kerberos-roasting-results"]);
+        assert_absent(&found, &[&material]);
+        let ticket = &found[0];
+        assert_eq!((ticket["account"].as_str(), ticket["service"].as_str()), (Some("krbtgt"), Some("kadmin/changepw")));
+        assert_eq!(ticket["encryption_type"], "aes256-cts-hmac-sha1-96");
+        let summary = &found[1];
+        assert_eq!(summary["service_ticket_hashes_by_encryption"]["aes256-cts-hmac-sha1-96"], 1);
+        assert_eq!(summary["error_lines"], 95);
+        assert_eq!(summary["errors"]["KDC_ERR_ETYPE_NOSUPP"], 60);
+        assert_eq!(summary["errors"]["KDC_ERR_S_PRINCIPAL_UNKNOWN"], 35);
+        // An ordinary pipe-separated file is not one.
+        assert!(scan("/tmp/table.txt", b"NAME|VALUE|NOTE\nTGIF|etype=1|x\n").is_empty());
     }
 
     #[test]

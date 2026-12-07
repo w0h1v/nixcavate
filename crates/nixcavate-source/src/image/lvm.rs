@@ -36,6 +36,12 @@ const MAX_NAME: usize = 128;
 pub struct LogicalVolume {
     /// `<volume group>-<logical volume>` restricted to a safe character set.
     pub name: String,
+    /// The name before it was made unique among the volume groups read together.
+    pub plain: String,
+    /// What tells its volume group from another of the same name: the group's id.
+    pub group: String,
+    /// The volume group's name as the metadata writes it.
+    pub group_name: String,
     pub reader: Shared,
     pub len: u64,
 }
@@ -78,6 +84,18 @@ pub fn open(pvs: Vec<(usize, Part)>) -> (Vec<LogicalVolume>, Vec<String>) {
         volume_group(copy, &by_uuid, &mut names, &mut volumes, &mut notes);
     }
     (volumes, notes)
+}
+
+/// What tells the volume group of the physical volume `part` from any other, when its
+/// metadata can be read.
+pub fn group_of(part: &Part) -> Option<String> {
+    let label = read_label(part).ok()?;
+    read_copy(part, &label.areas).ok().map(|copy| copy.key)
+}
+
+/// The same for a volume group description as text: a metadata backup file.
+pub fn key_of(text: &[u8]) -> Option<String> {
+    parse(text).and_then(volume_group_of).ok().map(|copy| copy.key)
 }
 
 /// A physical volume found in the image.
@@ -488,11 +506,13 @@ fn volume_group(
     }
     for (lv_name, value) in lvs.iter().take(MAX_LVS) {
         let Value::Section(lv) = value else { continue };
-        let name = unique(taken, clean(&format!("{}-{lv_name}", vg.name), MAX_NAME));
+        let plain = clean(&format!("{}-{lv_name}", vg.name), MAX_NAME);
+        let name = unique(taken, plain.clone());
         match linear(lv, extent_bytes, &pvs, physical) {
             Ok(linear) => {
                 let len = linear.len;
-                out.push(LogicalVolume { name, reader: Arc::new(linear), len });
+                let (group, group_name) = (vg.key.clone(), vg.name.clone());
+                out.push(LogicalVolume { name, plain, group, group_name, reader: Arc::new(linear), len });
             }
             Err(why) => notes.push(format!("logical volume {name} skipped: {why}")),
         }

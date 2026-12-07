@@ -37,8 +37,29 @@ const EXIT_PARTIAL: u8 = 1;
 /// The run could not start.
 const EXIT_USAGE: u8 = 2;
 
+/// `--version`: what the binary was built from, so that a result can be tied to a build.
+macro_rules! long_version {
+    ($features:literal) => {
+        concat!(
+            env!("CARGO_PKG_VERSION"),
+            "\ncommit: ",
+            env!("NIXCAVATE_COMMIT"),
+            " (",
+            env!("NIXCAVATE_COMMIT_DATE"),
+            ")\ntarget: ",
+            env!("NIXCAVATE_TARGET"),
+            "\nfeatures: ",
+            $features
+        )
+    };
+}
+#[cfg(feature = "yara")]
+const LONG_VERSION: &str = long_version!("yara");
+#[cfg(not(feature = "yara"))]
+const LONG_VERSION: &str = long_version!("none");
+
 #[derive(Parser)]
-#[command(name = "nixcavate", version, about, max_term_width = 100)]
+#[command(name = "nixcavate", version, long_version = LONG_VERSION, about, max_term_width = 100)]
 struct Cli {
     #[command(subcommand)]
     command: Command,

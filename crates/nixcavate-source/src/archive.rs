@@ -263,11 +263,26 @@ fn tar_entries(
     let mut hard_links = Vec::new();
     let (mut in_memory, mut kept, mut spooled, mut over_budget) = (0u64, 0u64, 0usize, 0u64);
     let mut archive = tar::Archive::new(reader);
+    // An archive that ends early or is damaged part-way (an interrupted copy) still holds what
+    // came before: that is read, and the damage is reported, instead of refusing all of it.
+    let mut cut: Option<io::Error> = None;
+    macro_rules! or_cut {
+        ($result:expr) => {
+            match $result {
+                Ok(value) => value,
+                Err(error) if ends_early(&error) => {
+                    cut = Some(error);
+                    break;
+                }
+                Err(error) => return Err(error),
+            }
+        };
+    }
     for item in archive.entries()? {
-        let mut item = item?;
+        let mut item = or_cut!(item);
         let header = item.header();
         let kind = header.entry_type();
-        let path = item.path()?.to_string_lossy().trim_start_matches("./").trim_matches('/').to_string();
+        let path = or_cut!(item.path()).to_string_lossy().trim_start_matches("./").trim_matches('/').to_string();
         let mut entry = Entry {
             path,
             size: item.size(),
@@ -280,7 +295,7 @@ fn tar_entries(
             store: Store::Dropped,
         };
         if kind.is_symlink() || kind.is_hard_link() {
-            let Some(target) = item.link_name()? else { continue };
+            let Some(target) = or_cut!(item.link_name()) else { continue };
             let target = target.to_string_lossy();
             entry.size = 0;
             if kind.is_hard_link() {
@@ -291,6 +306,11 @@ fn tar_entries(
         } else if kind.is_file() || kind.is_contiguous() || kind.is_gnu_sparse() {
             let start = item.raw_file_position() as usize;
             let range = start..start.saturating_add(entry.size as usize);
+            // A member that runs past the end of a plain tar: the file was cut inside it.
+            if mapped_len.is_some_and(|len| range.end > len) {
+                cut = Some(io::Error::new(io::ErrorKind::UnexpectedEof, "the archive ends inside a member"));
+                break;
+            }
             entry.store = match mapped_len {
                 Some(len) if !kind.is_gnu_sparse() && range.end <= len => Store::Slice(range),
                 // Not read by any artifact: kept only if file triage wants it and it fits the budget.
@@ -303,7 +323,8 @@ fn tar_entries(
                 }
                 _ if entry.size <= MEMORY_ENTRY && in_memory + entry.size <= MEMORY_TOTAL => {
                     let mut bytes = Vec::with_capacity(entry.size as usize);
-                    item.read_to_end(&mut bytes)?;
+                    or_cut!(item.read_to_end(&mut bytes));
+                    or_cut!(whole(bytes.len() as u64, entry.size));
                     in_memory += entry.size;
                     kept += entry.size;
                     Store::Memory(bytes.into())
@@ -313,7 +334,9 @@ fn tar_entries(
                     let spool = scratch.join(format!("{spooled}.spool"));
                     spooled += 1;
                     let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&spool)?;
-                    kept += io::copy(&mut item, &mut file)?;
+                    let copied = or_cut!(io::copy(&mut item, &mut file));
+                    or_cut!(whole(copied, entry.size));
+                    kept += copied;
                     Store::File(spool)
                 }
             };
@@ -333,6 +356,17 @@ fn tar_entries(
             entries[link].store = entries[target].store.clone();
         }
     }
+    if let Some(error) = cut {
+        // Nothing before the damage: this is not an archive that can be read at all.
+        if entries.is_empty() {
+            return Err(error);
+        }
+        warnings.push(format!(
+            "the archive is damaged or ends early ({error}): the {} entries before that point were read, and \
+             everything after it is missing",
+            entries.len()
+        ));
+    }
     if over_budget > 0 {
         warnings.push(format!(
             "{over_budget} archive entries were not kept: together they expand past {} MiB, which is the \
@@ -341,6 +375,25 @@ fn tar_entries(
         ));
     }
     Ok(entries)
+}
+
+/// A member read to fewer bytes than its header says was cut off.
+fn whole(read: u64, size: u64) -> io::Result<()> {
+    if read < size {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the archive ends inside a member"));
+    }
+    Ok(())
+}
+
+/// True for the errors a cut-off or corrupted archive gives when it is read: the stream ends
+/// inside a member, or the compressed data stops making sense. A full disk or a file that
+/// cannot be opened is not one of them.
+fn ends_early(error: &io::Error) -> bool {
+    if matches!(error.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::InvalidData) {
+        return true;
+    }
+    let text = error.to_string().to_ascii_lowercase();
+    ["unexpected eof", "incomplete", "corrupt", "invalid", "checksum", "crc"].iter().any(|word| text.contains(word))
 }
 
 /// 9999-12-31, in seconds: no real collection is newer.
@@ -454,6 +507,55 @@ mod tests {
         // Small entries stay in memory, large ones are spooled; both kinds are readable.
         assert!(matches!(streamed.entries[0].store, Store::Memory(_)));
         assert!(matches!(&streamed.entries[1].store, Store::File(p) if fs::read(p).unwrap().len() == 3 << 20));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An archive cut off part-way (an interrupted copy) gives what came before the cut and a
+    /// warning, compressed or not; one that is damaged from its first member is still refused.
+    #[test]
+    fn an_archive_that_ends_early_gives_what_precedes_the_cut() {
+        let mut builder = tar::Builder::new(Vec::new());
+        for (name, size) in
+            [("[root]/etc/passwd", 26usize), ("[root]/etc/hostname", 6), ("[root]/var/log/big.log", 200_000)]
+        {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(size as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            // Bytes that do not compress, so that cutting the compressed file cuts this member.
+            let body: Vec<u8> = (0..size).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+            builder.append_data(&mut header, name, &body[..]).unwrap();
+        }
+        let tar = builder.into_inner().unwrap();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        io::Write::write_all(&mut gz, &tar).unwrap();
+        let gz = gz.finish().unwrap();
+        let dir = std::env::temp_dir().join(format!("nixcavate-cut-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let keep = |_: &str| true;
+        let names = |listing: &Listing| listing.entries.iter().map(|e| e.path.clone()).collect::<Vec<_>>();
+
+        for (name, bytes) in [("cut.tar.gz", &gz[..gz.len() / 2]), ("cut.tar", &tar[..tar.len() / 2])] {
+            let file = dir.join(name);
+            fs::write(&file, bytes).unwrap();
+            let listing = open(&file, &keep, None, &dir.join(format!("{name}.scratch"))).unwrap();
+            assert_eq!(names(&listing), ["[root]/etc/passwd", "[root]/etc/hostname"], "{name}");
+            assert!(
+                listing.warnings.iter().any(|w| w.contains("ends early") && w.contains("the 2 entries before")),
+                "{name}: {:?}",
+                listing.warnings
+            );
+        }
+        // Whole archives carry no such warning.
+        let file = dir.join("whole.tar.gz");
+        fs::write(&file, &gz).unwrap();
+        let listing = open(&file, &keep, None, &dir.join("whole.scratch")).unwrap();
+        assert_eq!(listing.entries.len(), 3);
+        assert!(listing.warnings.is_empty(), "{:?}", listing.warnings);
+        // Cut inside the first member: nothing to give.
+        let file = dir.join("nothing.tar.gz");
+        fs::write(&file, &gz[..40]).unwrap();
+        assert!(open(&file, &keep, None, &dir.join("nothing.scratch")).is_err());
         fs::remove_dir_all(&dir).unwrap();
     }
 

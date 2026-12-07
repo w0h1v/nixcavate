@@ -166,10 +166,24 @@ impl Source {
         retention: Option<&Retention>,
         scratch: &Path,
     ) -> io::Result<Source> {
+        Source::open_among(path, keep, retention, scratch, &[])
+    }
+
+    /// [`Source::open_retaining`], for one of several inputs of a run. `others` are the other
+    /// inputs: when `path` is a disk image whose system mounts volumes it does not hold, they
+    /// are looked for in those that are images too (and in the images beside `path`), and what
+    /// was found is in [`Source::joined`].
+    pub fn open_among(
+        path: &Path,
+        keep: &dyn Fn(&str) -> bool,
+        retention: Option<&Retention>,
+        scratch: &Path,
+        others: &[PathBuf],
+    ) -> io::Result<Source> {
         let (mut image, mut warnings) = (None, Vec::new());
         let (mut entries, map) = if path.is_dir() {
             (dir::walk(path)?, None)
-        } else if let Some((entries, opened, notes)) = image::open(path, scratch)? {
+        } else if let Some((entries, opened, notes)) = image::open(path, scratch, others)? {
             image = Some(opened);
             warnings = notes;
             (entries, None)
@@ -304,6 +318,21 @@ impl Source {
 
     pub fn entries(&self) -> &[Entry] {
         &self.entries
+    }
+
+    /// Volumes of other image files that were read as part of a host of this image: the file,
+    /// and the volume's name in a source opened from that file alone.
+    pub fn joined(&self) -> &[(PathBuf, String)] {
+        self.image.as_ref().map_or(&[], |image| &image.joined)
+    }
+
+    /// Takes the volume `volume` out of this source, because another source read it as part
+    /// of its host, and returns how many entries went.
+    pub fn release(&mut self, volume: &str) -> usize {
+        let before = self.entries.len();
+        let prefix = format!("{volume}/");
+        self.entries.retain(|entry| !entry.path.starts_with(&prefix));
+        before - self.entries.len()
     }
 
     pub fn entry(&self, path: &str) -> Option<&Entry> {

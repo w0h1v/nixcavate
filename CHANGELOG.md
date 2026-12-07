@@ -31,6 +31,37 @@ First version.
   is given.
 - `auto-parse` and `analyze`: new option `--profile`, which adds an application's paths to
   artifacts (built-in `teamforge` and `jboss`, or a YAML file).
+- `analyze`: an indicator is one finding per host, with counts, the time range, the split
+  against the period and up to five example records, instead of one finding per matching
+  record; `--ioc-details` writes every match to `ioc-matches.jsonl` (a name a host folder may
+  not take). `--compact` deletes the parsed records and the timeline's intermediate files once
+  the analysis is written (`parsed_records_kept` in `coverage.json`).
+- `analyze`: per-client web counts take only the requests inside the period; the rest are
+  given as `requests_outside_period`. New finding `secret-file-world-readable` from the file
+  listing. Shared libraries in a temporary tree are rated by their surroundings. Ticket-request
+  logs of `|`-separated lines are read as Kerberos results.
+- `coverage.json`: `detection.detectors.yara` is `not_searched` when no rule compiled and has
+  `partial` when some did not; file triage has `files_read_not_listed`; several unreadable
+  files of one artifact with one reason are one `unsupported_input` gap.
+- `analyze`: a program run from a hidden or temporary path (`command-runs-hidden-path`,
+  `command-runs-from-temp`) is one finding per program and host, with the number of runs and
+  their time range, instead of one per run; under a development tool's own hidden directory
+  (`.vscode-server`, `.nvm`, `.cargo/bin`, ...) it is `low`.
+- A tar archive that ends early or is damaged part-way is read up to the damage, with a warning
+  that says how many entries were read; before, it was refused. An archive damaged from its
+  first member is still refused. `manifest.json` hosts gain `source_warnings`, and each is an
+  `evidence_incomplete` gap in `coverage.json`.
+- Disk images: a machine acquired as one image per disk is one host. A volume that a root's
+  fstab mounts and its own image does not hold is looked for in the images beside it and in
+  the other inputs of the run, and read as part of that host; before, each data disk was a
+  host of its own named `unknown`. See "One host across several images" in
+  `docs/LIMITATIONS.md` for what is matched and what is refused.
+- `coverage.json`: only an archive that ends early or entries that were not kept are
+  `evidence_incomplete` gaps; other source warnings stay in `manifest.json`.
+- `remote-access-log`: the VS Code server's `remoteagent.log`, which opens with a dated line that has no
+  message (or with a banner), is read; before, the task failed.
+- `nixcavate --version` also gives the commit, its date, the target and the features (`-V`
+  is still the version alone).
 - `haproxy-log`: new field `error`, and records with `mode` `connection-error` for connections
   that ended before a request (`SSL handshake failure`), with the timeline event
   `proxy_connection_error`. These lines were counted as unparsed before.

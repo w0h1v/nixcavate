@@ -35,6 +35,7 @@ pub const FINDINGS_NAME: &str = "findings.jsonl";
 pub const FILES_NAME: &str = "suspicious-files.jsonl";
 pub const HASHES_NAME: &str = "artifact-hashes.csv";
 pub const SUMMARY_NAME: &str = "summary.md";
+pub const IOC_DETAILS_NAME: &str = "ioc-matches.jsonl";
 
 #[derive(Args)]
 pub struct AnalyzeArgs {
@@ -92,6 +93,14 @@ pub struct AnalyzeArgs {
     /// Go on when several hosts are combined and the zone of one of them was assumed to be UTC
     #[arg(long)]
     accept_assumed_zone: bool,
+    /// Also write every record that holds an indicator to `ioc-matches.jsonl`. Without this an
+    /// indicator gets one finding per host, with counts and a few example records
+    #[arg(long, requires = "ioc")]
+    ioc_details: bool,
+    /// Keep only the analysis: delete the parsed records of each host and the timeline's
+    /// intermediate files once the findings, the timeline and the coverage are written
+    #[arg(long)]
+    compact: bool,
     #[command(flatten)]
     common: Common,
 }
@@ -153,6 +162,7 @@ fn detect(
     args: &AnalyzeArgs,
     rules: &RuleSet,
     iocs: &Iocs,
+    yara: &crate::yara::Prepared,
     period: Period,
 ) -> Result<Detection, String> {
     let output = &args.output;
@@ -163,8 +173,9 @@ fn detect(
     if !args.no_file_triage {
         let budget = triage::Budget::new(args.max_file_size << 20, args.max_triage_size << 20);
         let summary = triage::run(parsed.hosts, &|index| parsed.dirs[index].is_some(), &budget, iocs);
+        let trees = triage::library_trees(&summary.records);
         for record in &summary.records {
-            detection.findings.extend(triage::findings(record));
+            detection.findings.extend(triage::findings(record, &trees));
             for rule in rules
                 .rules
                 .iter()
@@ -176,16 +187,12 @@ fn detect(
                 }
             }
         }
-        detection.yara = crate::yara::scan(
-            &args.yara_rules,
-            parsed.hosts,
-            &summary.records,
-            args.strict_rules,
-            &mut detection.findings,
-        )?;
+        detection.yara = crate::yara::scan(yara, parsed.hosts, &summary.records, &mut detection.findings);
         detection.triage = json!({
             "files_listed": summary.records.len(),
             "files_read": summary.examined,
+            "files_read_not_listed": summary.read_not_listed,
+            "files_read_not_listed_note": "configuration files read for credential material and holding none: they are not listed, hashed or scanned with YARA",
             "bytes_read": summary.bytes_read,
             "files_not_read": summary.not_read,
             "bytes_not_read": summary.not_read_bytes,
@@ -196,9 +203,6 @@ fn detect(
         file_records = summary.records;
     } else {
         detection.triage = json!({"skipped": "--no-file-triage"});
-        if !args.yara_rules.is_empty() {
-            return Err("--yara-rules scans the triaged files and cannot be combined with --no-file-triage".into());
-        }
     }
     write_lines(&output.join(FILES_NAME), &file_records)?;
     fs::write(output.join(HASHES_NAME), triage::hashes_csv(&file_records))
@@ -223,6 +227,11 @@ fn detect(
         .filter_map(|t| Some(((t.host.clone(), t.artifact.clone(), t.input.clone()), t.input_modified.clone()?)))
         .collect();
     let mut detector = Detector::new(rules, iocs, period, &lookup, modified);
+    if args.ioc_details {
+        let path = output.join(IOC_DETAILS_NAME);
+        let file = File::create(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        detector.write_ioc_details(Box::new(BufWriter::new(file)));
+    }
     for task in parsed.manifest.tasks.iter().filter(|t| t.artifact == "bodyfile" && t.records > 0) {
         detector.has_listing(&task.host);
     }
@@ -589,7 +598,11 @@ pub fn run(args: AnalyzeArgs) -> Result<u8, String> {
     if args.ioc.is_some() && iocs.is_empty() {
         return Err(format!("{}: no indicator in the file", args.ioc.as_deref().unwrap_or(Path::new("")).display()));
     }
-    crate::yara::check(&args.yara_rules)?;
+    if !args.yara_rules.is_empty() && args.no_file_triage {
+        return Err("--yara-rules scans the triaged files and cannot be combined with --no-file-triage".into());
+    }
+    // Compiled before any evidence is read: a rule file that does not compile stops a strict run now.
+    let yara = crate::yara::prepare(&args.yara_rules, args.strict_rules)?;
     let extra_paths = crate::profile::load(&args.profile)?;
     let quiet = args.common.quiet;
     let common = Common {
@@ -633,7 +646,7 @@ pub fn run(args: AnalyzeArgs) -> Result<u8, String> {
                 parsed.manifest.hosts.len()
             ));
         }
-        detection = Some(detect(parsed, &args, &rules, &iocs, period)?);
+        detection = Some(detect(parsed, &args, &rules, &iocs, &yara, period)?);
         Ok(())
     })?;
     let mut detection = detection.ok_or("the detection pass did not run")?;
@@ -665,6 +678,7 @@ pub fn run(args: AnalyzeArgs) -> Result<u8, String> {
     let detection_cover = detection_coverage(&manifest, &rules, &iocs, &detection);
     let mut cover_json = serde_json::to_value(&cover).map_err(|e| e.to_string())?;
     if let Some(map) = cover_json.as_object_mut() {
+        map.insert("parsed_records_kept".into(), (!args.compact).into());
         map.insert("detection".into(), detection_cover.clone());
         map.insert("web_logs".into(), detection.web.clone());
     }
@@ -674,6 +688,16 @@ pub fn run(args: AnalyzeArgs) -> Result<u8, String> {
     let summary = summary_markdown(&manifest, &cover, &detection_cover, &detection, &findings, &args, &evidence);
     let summary_path = args.output.join(SUMMARY_NAME);
     fs::write(&summary_path, summary).map_err(|e| format!("{}: {e}", summary_path.display()))?;
+
+    if args.compact {
+        // The analysis is written: what it was made from can go. The manifest still names the
+        // record files, and `parsed_records_kept` in the coverage says they are gone.
+        let mut gone: Vec<PathBuf> = manifest.hosts.iter().map(|h| args.output.join(&h.output_dir)).collect();
+        gone.push(args.output.join(crate::auto_parse::RUNS_DIR));
+        for directory in gone.iter().filter(|d| d.starts_with(&args.output) && **d != args.output && d.is_dir()) {
+            fs::remove_dir_all(directory).map_err(|e| format!("{}: {e}", directory.display()))?;
+        }
+    }
 
     let failed = manifest.tasks.iter().filter(|t| t.status == Status::Failed).count();
     if !quiet {
