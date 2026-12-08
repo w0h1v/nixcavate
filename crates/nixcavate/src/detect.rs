@@ -191,13 +191,103 @@ struct IocHits {
     examples: Vec<(bool, Finding)>,
 }
 
-/// One program run from a hidden or temporary path on one host: the earliest run, and how many.
+/// The same thing found again and again on one host (a program run from a hidden path, one
+/// command in several logs): the earliest record, and how many there are.
 struct Repeated {
     finding: Finding,
     runs: u64,
     first: String,
     last: String,
+    /// How many of the records each artifact holds.
+    sources: BTreeMap<String, u64>,
+    /// True when the records are runs of one program rather than one command line.
+    program: bool,
 }
+
+/// What stands for the Qualys scanner's commands, which all differ by a serial number.
+const QUALYS_WRAPPER: &str = "the Qualys scanner's command wrapper";
+
+/// A command line as the key of its repeats: process ids differ from run to run.
+fn command_key(command: &str) -> String {
+    let mut out = String::with_capacity(command.len());
+    let mut rest = command;
+    while let Some(at) = rest.find("/proc/") {
+        let (head, tail) = rest.split_at(at + 6);
+        out.push_str(head);
+        let digits = tail.bytes().take_while(u8::is_ascii_digit).count();
+        if digits > 0 && tail[digits..].starts_with('/') {
+            out.push_str("<pid>");
+        } else {
+            out.push_str(&tail[..digits]);
+        }
+        rest = &tail[digits..];
+    }
+    out.push_str(rest);
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The path inside a container image layer or a container's file system, when `path` lies in
+/// one (`.../overlay2/<id>/diff/usr/bin/su` is the image's `/usr/bin/su`).
+fn inside_container_layer(path: &str) -> Option<&str> {
+    for (store, roots) in [
+        ("/overlay2/", &["/diff/", "/merged/"][..]),
+        ("/overlay/", &["/diff/", "/merged/"][..]),
+        ("/snapshots/", &["/fs/"][..]),
+    ] {
+        // Every place the store's name stands, one after another (`snapshots/snapshots/6/fs`).
+        let places = path.char_indices().filter(|(at, _)| path[*at..].starts_with(store));
+        for (at, _) in places {
+            let below = &path[at + store.len()..];
+            // One name (the layer's id), then the root of the layer.
+            let Some(slash) = below.find('/') else { continue };
+            for root in roots {
+                if below[slash..].starts_with(root) {
+                    return Some(&below[slash + root.len() - 1..]);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// A file that makes something run or lets someone in, by its path: what it is, the ATT&CK
+/// technique, and whether a change to it is serious by itself.
+fn persistence_path(path: &str) -> Option<(&'static str, &'static str, bool)> {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    if path.contains("/.ssh/") && matches!(name, "authorized_keys" | "authorized_keys2") {
+        return Some(("the keys that may log in to the account", "T1098.004", path.starts_with("/root/")));
+    }
+    if let Some(below) = path.strip_prefix("/etc/systemd/system/") {
+        let unit = [".service", ".timer", ".socket", ".path"].iter().any(|suffix| name.ends_with(suffix));
+        let drop_in = below.contains(".d/") && name.ends_with(".conf");
+        return (unit || drop_in).then_some(("a systemd unit", "T1543.002", false));
+    }
+    if matches!(path, "/etc/ld.so.preload") {
+        return Some(("the list of libraries loaded into every program", "T1574.006", true));
+    }
+    if matches!(path, "/etc/crontab" | "/etc/rc.local" | "/etc/rc.d/rc.local") {
+        let cron = path == "/etc/crontab";
+        return Some((
+            if cron { "a cron table" } else { "a boot script" },
+            if cron { "T1053.003" } else { "T1037.004" },
+            false,
+        ));
+    }
+    if path.starts_with("/etc/cron.d/") || path.starts_with("/var/spool/cron/") {
+        return Some(("a cron table", "T1053.003", false));
+    }
+    if path == "/etc/sudoers" || path.starts_with("/etc/sudoers.d/") {
+        return Some(("the sudo rules", "T1548.003", false));
+    }
+    if path.starts_with("/etc/profile.d/") && name.ends_with(".sh") {
+        return Some(("a login script", "T1546.004", false));
+    }
+    None
+}
+
+/// How long before the newest file of a collection a change to a persistence file is reported,
+/// when no period was given.
+const RECENT_DAYS: i64 = 30;
 
 /// Hidden directories that development tools install themselves in and run from.
 const TOOL_DIRECTORIES: [&str; 12] = [
@@ -349,8 +439,13 @@ pub struct Detector<'a> {
     pub rule_matches: BTreeMap<String, u64>,
     pub ioc_matches: BTreeMap<String, u64>,
     ioc_hits: BTreeMap<(String, String), IocHits>,
-    /// (host, check, program) of the commands that are reported once per program.
+    /// (host, check, program or command) of the findings that are reported once however often
+    /// they recur.
     repeated: BTreeMap<(String, String, String), Repeated>,
+    /// How many distinct entries of `repeated` a check has on a host.
+    distinct: HashMap<(String, String), u32>,
+    /// The newest time any input of a host was written: about when it was collected.
+    collected: HashMap<String, String>,
     /// Where every single indicator match is written, when that was asked for.
     ioc_details: Option<Box<dyn std::io::Write + 'a>>,
     web: BTreeMap<(String, String), WebLog>,
@@ -369,6 +464,13 @@ impl<'a> Detector<'a> {
     ) -> Self {
         let listing_rules =
             rules.rules.iter().any(|r| r.origin != crate::rules::Origin::Builtin && r.applies_to("bodyfile"));
+        let mut collected: HashMap<String, String> = HashMap::new();
+        for ((host, _, _), time) in &modified {
+            let newest = collected.entry(host.clone()).or_default();
+            if time > newest {
+                newest.clone_from(time);
+            }
+        }
         Detector {
             joins: Joins::default(),
             rules,
@@ -387,6 +489,8 @@ impl<'a> Detector<'a> {
             ioc_matches: BTreeMap::new(),
             ioc_hits: BTreeMap::new(),
             repeated: BTreeMap::new(),
+            distinct: HashMap::new(),
+            collected,
             ioc_details: None,
             web: BTreeMap::new(),
             listing_rules,
@@ -467,9 +571,9 @@ impl<'a> Detector<'a> {
             || memchr::memmem::find(line, b"\"suid\":true").is_some()
             || memchr::memmem::find(line, b"\"sgid\":true").is_some()
             || memchr::memmem::find(line, b"\"world_writable\":true").is_some()
-            || self
-                .path_of_line(line)
-                .is_some_and(|path| self.wanted_paths.contains(path) || secret_path(path).is_some())
+            || self.path_of_line(line).is_some_and(|path| {
+                self.wanted_paths.contains(path) || secret_path(path).is_some() || persistence_path(path).is_some()
+            })
     }
 
     fn path_of_line<'l>(&self, line: &'l [u8]) -> Option<&'l str> {
@@ -556,7 +660,7 @@ impl<'a> Detector<'a> {
         };
     }
 
-    fn commands(&mut self, record: &Value, persistence: bool, out: &mut Vec<Finding>) {
+    fn commands(&mut self, record: &Value, persistence: bool) {
         let artifact = text(record, "artifact");
         // Process accounting keeps the program name only, and a cron line that sets a variable runs nothing.
         if artifact == "pacct" || matches!(artifact, "cron" | "anacron") && text(record, "kind") != "job" {
@@ -588,53 +692,105 @@ impl<'a> Detector<'a> {
             finding.reasoning = crate::findings::redact(&hit.why).into_owned();
             finding.validation = hit.validate.to_string();
             self.bound_time(&mut finding);
+            // A script the cloud agent was given has no time in it: the agent wrote the file
+            // when the command arrived.
+            if artifact == "cloud-remote-exec" && record["time"].is_null() && finding.time.is_some() {
+                finding.time_note =
+                    "the time the agent wrote the script file, which is when the command was delivered".into();
+            }
             // A program run from a hidden or temporary path is run again and again (a service,
             // an editor's server): one finding per program, with how often, not one per run.
-            if matches!(hit.id, "command-runs-hidden-path" | "command-runs-from-temp") {
-                let program = executed_paths(command)
-                    .into_iter()
-                    .next()
-                    .unwrap_or_else(|| command.split_whitespace().next().unwrap_or("").to_string());
-                if hit.id == "command-runs-hidden-path" && TOOL_DIRECTORIES.iter().any(|dir| program.contains(dir)) {
+            let by_program = matches!(hit.id, "command-runs-hidden-path" | "command-runs-from-temp");
+            if by_program {
+                let scanner = command.contains("__QUALYS");
+                let program = if scanner {
+                    QUALYS_WRAPPER.to_string()
+                } else {
+                    executed_paths(command)
+                        .into_iter()
+                        .next()
+                        .unwrap_or_else(|| command.split_whitespace().next().unwrap_or("").to_string())
+                };
+                if scanner {
+                    finding.severity = Level::Low;
+                    finding.reasoning.push_str(
+                        "; the line is one the Qualys vulnerability scanner runs over SSH, which writes each \
+                         command's errors to a hidden file under /tmp",
+                    );
+                } else if hit.id == "command-runs-hidden-path"
+                    && TOOL_DIRECTORIES.iter().any(|dir| program.contains(dir))
+                {
                     finding.severity = Level::Low;
                     finding.reasoning.push_str(
                         "; the path is the hidden directory a development tool installs itself in, which is where \
                          such a tool runs from and also somewhere a program can be put to pass for one",
                     );
                 }
-                let time = finding.time.clone().unwrap_or_default();
-                let key = (finding.host.clone(), finding.id.clone(), program);
-                match self.repeated.get_mut(&key) {
-                    Some(seen) => {
-                        seen.runs += 1;
-                        if !time.is_empty() && (seen.first.is_empty() || time < seen.first) {
-                            // The earliest run is the one the finding shows.
-                            seen.finding = finding;
-                        }
-                        stamp(&mut seen.first, &mut seen.last, &time);
-                    }
-                    None => {
-                        let (first, last) = (time.clone(), time);
-                        self.repeated.insert(key, Repeated { finding, runs: 1, first, last });
-                    }
-                }
+                self.repeat(program, true, finding);
                 continue;
             }
-            self.push(out, finding);
+            // The same command is often in several logs at once (sudo's own, the auth log, the
+            // journal) and is run more than once: one finding for it, with how many records.
+            self.repeat(command_key(command), false, finding);
         }
     }
 
-    /// The programs run from hidden and temporary paths, one finding each.
+    /// Counts `finding` with the others of its check that have the same `key` on its host;
+    /// [`repeated_findings`](Self::repeated_findings) writes one finding for them all.
+    fn repeat(&mut self, key: String, program: bool, finding: Finding) {
+        let time = finding.time.clone().unwrap_or_default();
+        let key = (finding.host.clone(), finding.id.clone(), key);
+        match self.repeated.get_mut(&key) {
+            Some(seen) => {
+                seen.runs += 1;
+                *seen.sources.entry(finding.artifact.clone()).or_default() += 1;
+                if !time.is_empty() && (seen.first.is_empty() || time < seen.first) {
+                    // The earliest record is the one the finding shows.
+                    seen.finding = finding;
+                }
+                stamp(&mut seen.first, &mut seen.last, &time);
+            }
+            None => {
+                // A check that finds more distinct things than it may report stops being kept.
+                let distinct = self.distinct.entry((key.0.clone(), key.1.clone())).or_default();
+                *distinct += 1;
+                if *distinct > MAX_PER_CHECK {
+                    *self.suppressed.entry(finding.id.clone()).or_default() += 1;
+                    return;
+                }
+                let sources = BTreeMap::from([(finding.artifact.clone(), 1)]);
+                let (first, last) = (time.clone(), time);
+                self.repeated.insert(key, Repeated { finding, runs: 1, first, last, sources, program });
+            }
+        }
+    }
+
+    /// One finding for each thing that recurs: a program run from a hidden or temporary path,
+    /// a command that is in several records.
     fn repeated_findings(&mut self, out: &mut Vec<Finding>) {
-        for ((_, _, program), seen) in std::mem::take(&mut self.repeated) {
+        for ((_, _, key), seen) in std::mem::take(&mut self.repeated) {
             let mut finding = seen.finding;
             if seen.runs > 1 {
-                finding.reasoning.push_str(&format!("; {program} was run {} times in the records searched", seen.runs));
+                if seen.program {
+                    finding.reasoning.push_str(&format!("; {key} was run {} times in the records searched", seen.runs));
+                } else {
+                    let sources =
+                        seen.sources.iter().map(|(artifact, n)| format!("{artifact}: {n}")).collect::<Vec<_>>();
+                    finding.reasoning.push_str(&format!(
+                        "; the same command is in {} records ({}), which this one finding stands for",
+                        seen.runs,
+                        sources.join(", ")
+                    ));
+                }
                 if !seen.first.is_empty() {
                     finding.reasoning.push_str(&format!(", from {} to {}", seen.first, seen.last));
                 }
                 finding.time_note = if finding.time.is_some() {
-                    "the first of the runs".into()
+                    if seen.program {
+                        "the first of the runs".into()
+                    } else {
+                        "the first of the records".into()
+                    }
                 } else {
                     std::mem::take(&mut finding.time_note)
                 };
@@ -793,6 +949,10 @@ impl<'a> Detector<'a> {
         if USUAL.iter().any(|dir| path.starts_with(dir)) || temp {
             return;
         }
+        // A container image has its own /usr/bin: `su` in a layer is where the image keeps it.
+        if inside_container_layer(path).is_some_and(|inner| USUAL.iter().any(|dir| inner.starts_with(dir))) {
+            return;
+        }
         let mut finding = Finding::of_record(record, "execution-join");
         finding.id = "setuid-file-in-unusual-location".into();
         finding.severity = if record["uid"] == 0 { Level::High } else { Level::Medium };
@@ -844,6 +1004,61 @@ impl<'a> Detector<'a> {
                 .into();
         finding.time = record["changed"].as_str().map(str::to_string);
         finding.time_note = "the file's inode change time: when its mode or owner last changed".into();
+        self.push(out, finding);
+    }
+
+    /// A file that makes something run or lets someone in, changed in the period under
+    /// investigation or, without one, shortly before the collection was made.
+    fn persistence_changed(&mut self, record: &Value, out: &mut Vec<Finding>) {
+        let (path, host) = (text(record, "path"), text(record, "host"));
+        let Some((what, technique, serious)) = persistence_path(path) else { return };
+        if !text(record, "mode").starts_with('-') {
+            return;
+        }
+        let changed = text(record, "changed");
+        let Ok(at) = crate::timeline::parse_time(changed) else { return };
+        let bounded = self.period.start.is_some() || self.period.end.is_some();
+        let mut when = String::new();
+        if bounded {
+            if self.placed(changed) != Placed::Inside {
+                return;
+            }
+            when.push_str("inside the period under investigation");
+        } else {
+            let Some(collected) = self.collected.get(host) else { return };
+            let Ok(newest) = crate::timeline::parse_time(collected) else { return };
+            let days = (newest - at) / 86_400_000_000_000;
+            if at > newest || days > RECENT_DAYS {
+                return;
+            }
+            when.push_str(&format!(
+                "{days} days before the newest file of the collection ({collected}), which is about when it was made"
+            ));
+        }
+        let mut finding = Finding::of_record(record, "execution-join");
+        finding.id = "persistence-file-recently-changed".into();
+        finding.severity = if serious { Level::High } else { Level::Medium };
+        finding.confidence = Confidence::Low;
+        finding.category = "persistence".into();
+        finding.technique = technique.into();
+        finding.tactic = "Persistence".into();
+        finding.title = "File that grants access or runs at boot was changed recently".into();
+        finding.reasoning = format!("{path} is {what}, and was last changed {changed}: {when}");
+        // `touch` and `cp -p` set the modification time and cannot set the change time.
+        let modified = text(record, "modified");
+        if let Ok(written) = crate::timeline::parse_time(modified) {
+            if at - written > 86_400_000_000_000 {
+                finding.reasoning.push_str(&format!(
+                    "; its modification time, {modified}, is more than a day earlier, as when a file is copied \
+                     with its times or has them set by hand"
+                ));
+            }
+        }
+        finding.validation = "Read the file and tell what in it is new; ask the host's owner whether the change \
+                              was theirs; look in the timeline for the logins and commands of that minute"
+            .into();
+        finding.time = Some(changed.to_string());
+        finding.time_note = "the file's inode change time: when its content, mode or owner last changed".into();
         self.push(out, finding);
     }
 
@@ -1034,9 +1249,10 @@ impl<'a> Detector<'a> {
         if artifact == "bodyfile" {
             self.setuid(record, &mut out);
             self.exposed_secret(record, &mut out);
+            self.persistence_changed(record, &mut out);
         } else {
             let persistence = self.persistence(record, &mut out);
-            self.commands(record, persistence, &mut out);
+            self.commands(record, persistence);
             // A writable script in a cron or init directory is a persistence check of its own.
             if !(persistence && matches!(artifact, "init-d" | "cron-scripts")) {
                 self.execution_joins(record, &mut out);
@@ -1050,7 +1266,12 @@ impl<'a> Detector<'a> {
             *self.rule_matches.entry(rule.id.clone()).or_default() += 1;
             let mut finding = rule.finding(record);
             self.bound_time(&mut finding);
-            self.push(&mut out, finding);
+            // A collection lists the running processes several times over (`ps -ef`, `ps aux`,
+            // ...): a rule that matches a process matches each of its listings.
+            match schema::command_line(record).filter(|_| artifact == "live-processes") {
+                Some(command) => self.repeat(command_key(command), false, finding),
+                None => self.push(&mut out, finding),
+            }
         }
         let iocs = self.iocs;
         for ioc in iocs.find(raw) {
@@ -1177,16 +1398,25 @@ mod tests {
     }
 
     fn run(records: &[Value], iocs: &Iocs, lookup: &dyn Fn(&str, &str) -> Option<Meta>) -> Vec<Finding> {
+        let period = Period {
+            start: crate::timeline::parse_time("2026-12-04").ok(),
+            end: crate::timeline::parse_time("2026-12-06").ok(),
+        };
+        run_in(period, records, iocs, lookup)
+    }
+
+    fn run_in(
+        period: Period,
+        records: &[Value],
+        iocs: &Iocs,
+        lookup: &dyn Fn(&str, &str) -> Option<Meta>,
+    ) -> Vec<Finding> {
         let mut rules = RuleSet::default();
         rules.add_text(crate::rules::BUILTIN_RULES, "builtin", Origin::Builtin);
         let modified = HashMap::from([(
             ("web01".to_string(), "bash-history".to_string(), "root/.bash_history".to_string()),
             "2026-12-05T02:00:00Z".to_string(),
         )]);
-        let period = Period {
-            start: crate::timeline::parse_time("2026-12-04").ok(),
-            end: crate::timeline::parse_time("2026-12-06").ok(),
-        };
         let mut detector = Detector::new(&rules, iocs, period, lookup, modified);
         for record in records.iter().filter(|r| Detector::FIRST_PASS.contains(&text(r, "artifact"))) {
             detector.collect(record);
@@ -1229,7 +1459,9 @@ mod tests {
         let history = json!({"host":"web01","artifact":"bash-history","source_path":"root/.bash_history","source_line":7,"user":"root","time":null,"command":"sudo find /var -type f -delete"});
         let timed = json!({"host":"web01","artifact":"sudo-log","source_path":"var/log/sudo.log","source_line":2,"user":"alice","run_user":"root","time":"2026-12-04T20:15:00Z","command":"/usr/bin/find /var -type f -delete"});
         let old = json!({"host":"web01","artifact":"audit-log","source_path":"var/log/audit/audit.log","source_offset":9,"record_type":"EXECVE","time":"2026-11-01T00:00:00Z","command":"rm -rf /var/log"});
-        let out = run(&[history, timed, old], &Iocs::empty(), &no_lookup);
+        let mut out = run(&[history, timed, old], &Iocs::empty(), &no_lookup);
+        // The order the records were given in: history, sudo, audit.
+        out.sort_by_key(|f| ["bash-history", "sudo-log", "audit-log"].iter().position(|a| *a == f.artifact));
         assert_eq!(
             ids(&out),
             [
@@ -1440,6 +1672,152 @@ mod tests {
         );
         assert_eq!(agent.severity, Level::Medium);
         assert!(agent.reasoning.contains("/home/alice/.cache/.x/agent was run 3 times"), "{}", agent.reasoning);
+    }
+
+    #[test]
+    fn a_command_in_several_logs_is_one_finding() {
+        let logged = |artifact: &str, path: &str, second: u32, command: &str| {
+            json!({"host":"web01","artifact":artifact,"source_path":path,"source_line":second,"user":"alice",
+                   "time":format!("2026-12-04T20:00:{second:02}Z"),"command":command})
+        };
+        let key = "/usr/bin/cat /home/bob/.kube/config";
+        let mut records = vec![
+            logged("sudo-log", "var/log/sudo.log", 5, key),
+            logged("auth-log", "var/log/secure", 5, key),
+            logged("journald", "var/log/journal/system.journal", 5, key),
+            logged("sudo-log", "var/log/sudo.log", 9, key),
+        ];
+        // Process ids differ from one run to the next.
+        records.extend((0..6).map(|n| {
+            logged("sudo-log", "var/log/sudo.log", 20 + n, &format!("/usr/bin/cat /proc/{}/environ", 4000 + n))
+        }));
+        let out = run(&records, &Iocs::empty(), &no_lookup);
+        assert_eq!(
+            ids(&out),
+            [("command-credential-store-access", Level::High), ("command-process-memory-read", Level::Medium)]
+        );
+        assert!(
+            out[0].reasoning.ends_with(
+                "; the same command is in 4 records (auth-log: 1, journald: 1, sudo-log: 2), which this one finding \
+                 stands for, from 2026-12-04T20:00:05Z to 2026-12-04T20:00:09Z"
+            ),
+            "{}",
+            out[0].reasoning
+        );
+        assert_eq!(out[0].time_note, "the first of the records");
+        assert!(out[1].reasoning.contains("the same command is in 6 records (sudo-log: 6)"), "{}", out[1].reasoning);
+    }
+
+    #[test]
+    fn a_scanner_and_a_container_image_are_not_leads() {
+        let scan = |n: u32| {
+            json!({"host":"web01","artifact":"bash-history","source_path":"root/.bash_history","source_line":n,"user":"root","time":null,
+                   "command":format!("echo __QUALYS\\_EOC__{n}__;(uname -a ) 2>/tmp/.qualys.0a1b.{n};echo __QUALYS\\_EOC__{}__", n + 1)})
+        };
+        let mut records: Vec<Value> = (0..12).map(scan).collect();
+        // `su` where an image keeps it, and a setuid file an image has no reason to hold.
+        records.push(listed("/data/docker/overlay2/0f1e2d/diff/usr/bin/su", "-rwsr-xr-x", 0, 0));
+        records.push(listed("/data/docker/overlay2/0f1e2d/diff/srv/x", "-rwsr-xr-x", 0, 0));
+        let out = run(&records, &Iocs::empty(), &no_lookup);
+        assert_eq!(
+            ids(&out),
+            [("setuid-file-in-unusual-location", Level::High), ("command-runs-hidden-path", Level::Low)]
+        );
+        assert!(out[0].reasoning.starts_with("/data/docker/overlay2/0f1e2d/diff/srv/x"), "{}", out[0].reasoning);
+        assert!(
+            out[1].reasoning.contains("the Qualys scanner's command wrapper was run 12 times"),
+            "{}",
+            out[1].reasoning
+        );
+        assert_eq!(inside_container_layer("/var/lib/containerd/snapshots/12/fs/usr/bin/su"), Some("/usr/bin/su"));
+        assert_eq!(inside_container_layer("/data/state/snapshots/snapshots/6/fs/usr/bin/su"), Some("/usr/bin/su"));
+        assert_eq!(inside_container_layer("/home/alice/overlay2/notes"), None);
+        // An escaped `|` in a pattern does not start a command.
+        let pattern = json!({"host":"web01","artifact":"audit-log","source_path":"var/log/audit/audit.log","source_offset":3,
+                             "time":"2026-12-04T20:00:00Z","command":"grep -q -E \\|\"/home/alice\"/.rhosts\\| /tmp/list"});
+        assert_eq!(ids(&run(&[pattern], &Iocs::empty(), &no_lookup)), []);
+    }
+
+    #[test]
+    fn a_persistence_file_changed_just_before_collection() {
+        // `run` says the history was last written 2026-12-05T02:00:00Z: about when it was collected.
+        let changed = |path: &str, mode: &str, changed: &str, modified: &str| {
+            let mut record = listed(path, mode, 0, 0);
+            record["changed"] = json!(changed);
+            record["modified"] = json!(modified);
+            record
+        };
+        let records = [
+            changed(
+                "/etc/systemd/system/report-mailer.service",
+                "-rw-r--r--",
+                "2026-11-22T14:31:40Z",
+                "2026-11-19T06:00:00Z",
+            ),
+            changed("/root/.ssh/authorized_keys", "-rw-------", "2026-11-22T14:33:02Z", "2026-11-22T14:33:02Z"),
+            changed("/etc/systemd/system/old.service", "-rw-r--r--", "2025-03-01T00:00:00Z", "2025-03-01T00:00:00Z"),
+            changed(
+                "/etc/systemd/system/multi-user.target.wants/report-mailer.service",
+                "lrwxrwxrwx",
+                "2026-11-22T14:31:40Z",
+                "2026-11-22T14:31:40Z",
+            ),
+            changed(
+                "/usr/lib/systemd/system/sshd.service",
+                "-rw-r--r--",
+                "2026-11-30T00:00:00Z",
+                "2026-11-30T00:00:00Z",
+            ),
+        ];
+        let out = run_in(Period { start: None, end: None }, &records, &Iocs::empty(), &no_lookup);
+        assert_eq!(
+            ids(&out),
+            [("persistence-file-recently-changed", Level::Medium), ("persistence-file-recently-changed", Level::High)]
+        );
+        assert_eq!(
+            out[0].reasoning,
+            "/etc/systemd/system/report-mailer.service is a systemd unit, and was last changed 2026-11-22T14:31:40Z: 12 days \
+             before the newest file of the collection (2026-12-05T02:00:00Z), which is about when it was made; its \
+             modification time, 2026-11-19T06:00:00Z, is more than a day earlier, as when a file is copied with its \
+             times or has them set by hand"
+        );
+        assert_eq!(out[1].time.as_deref(), Some("2026-11-22T14:33:02Z"));
+        // With a period, what counts is a change inside it: none of these is.
+        assert_eq!(ids(&run(&records, &Iocs::empty(), &no_lookup)), []);
+    }
+
+    #[test]
+    fn a_script_from_the_cloud_agent_is_dated_by_its_file() {
+        let script = json!({"host":"web01","artifact":"cloud-remote-exec","source_path":"var/lib/amazon/ssm/i-0abc/document/orchestration/1f2e/awsrunShellScript/0.awsrunShellScript/_script.sh",
+                            "cloud":"aws","kind":"script","time":null,"modified":"2026-12-04T13:20:00Z",
+                            "command":"nmap -sV 192.0.2.0/24"});
+        let out = run(&[script], &Iocs::empty(), &no_lookup);
+        assert_eq!(ids(&out), [("command-network-scan", Level::High)]);
+        assert_eq!(out[0].time.as_deref(), Some("2026-12-04T13:20:00Z"));
+        assert!(out[0].time_note.starts_with("the time the agent wrote the script file"), "{}", out[0].time_note);
+        assert_eq!(out[0].in_period, Some(true));
+    }
+
+    #[test]
+    fn a_process_in_shared_memory_is_one_critical_finding() {
+        let listing = |path: &str, line: u32| {
+            json!({"host":"web01","artifact":"live-processes","source_path":path,"source_line":line,"user":"root","time":null,
+                   "command":"/dev/shm/kworkerd --serve"})
+        };
+        let records = [
+            listing("live_response/process/ps_-ef.txt", 12),
+            listing("live_response/process/ps_auxwww.txt", 12),
+            listing("live_response/process/ps_-eo_args.txt", 12),
+        ];
+        let out = run(&records, &Iocs::empty(), &no_lookup);
+        let memory: Vec<&Finding> = out.iter().filter(|f| f.id == "process-runs-from-shared-memory").collect();
+        assert_eq!(memory.len(), 1, "{:?}", ids(&out));
+        assert_eq!(memory[0].severity, Level::Critical);
+        assert!(
+            memory[0].reasoning.contains("the same command is in 3 records (live-processes: 3)"),
+            "{}",
+            memory[0].reasoning
+        );
     }
 
     #[test]

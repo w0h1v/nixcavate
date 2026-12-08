@@ -74,7 +74,16 @@ the finding shows the earliest run and says how many there were and over what ti
 program under the hidden directory a development tool installs itself in (`.vscode-server`,
 `.cursor-server`, `.nvm`, `.cargo/bin`, `.rustup`, `.pyenv`, `.sdkman`, `.local/bin`,
 `.dotnet`) is `low` and not `medium`: that is where those tools run from, and also somewhere
-a program can be put to pass for one.
+a program can be put to pass for one. The commands the Qualys scanner runs over SSH, which
+write to a hidden file under `/tmp`, are one `low` finding together.
+
+A command is one finding for one check and host however many records hold it: `sudo` writes
+one run to its own log, to the auth log and to the journal, and a job runs the same line
+every hour. The finding shows the earliest record, and `reasoning` says how many records it
+stands for, in which artifacts, and over what time. Process ids in `/proc/<pid>/` paths are
+not part of what makes two commands the same. A built-in or user rule that matches a
+process listing is likewise one finding per command line, because a collection lists the
+running processes several times over.
 
 ## Detectors
 
@@ -87,7 +96,19 @@ Group Policy passwords included), credential dumping and cracking tools, setuid 
 capabilities, UID 0 accounts, sudoers and `authorized_keys` writes, Kerberoasting and AS-REP
 roasting, directory enumeration, remote execution over SMB, WMI and WinRM, network scans,
 reverse shells, download-and-execute, encoded payloads, and Java compiled or run from a
-temporary directory.
+temporary directory. It also reports a search of the host for keys (`find` for `id_*`,
+`*.pem`, `authorized_keys`: `command-key-search`) and the reading of several accounts' shell
+histories at once (`command-history-harvest`).
+
+Three things that look like attacks and are not are told apart. `find` under a log directory
+that deletes only files at least an hour old (`-mtime +2`, `-mmin +360`) is log retention:
+`command-log-retention`, `low`, where a `find` that deletes without that limit stays
+`command-log-destruction`, `critical`. Writing to `/dev/tcp/<host>/<port>` without reading
+back or joining it to a shell is a test of whether the port answers: `command-port-probe`,
+`medium`, not a reverse shell. And `rm -rf *` removes what is in the shell's directory, which
+the line does not name, so it is not the removal of a system directory. A script delivered by
+a cloud agent (`cloud-remote-exec`) has no time in it; its finding and its timeline event take
+the time the agent wrote the script file, and `time_note` says so.
 
 **`persistence`** is the checks of [`persistence-hunter`](PERSISTENCE_HUNTER.md).
 
@@ -102,7 +123,18 @@ listing (the UAC body file) when there is one, else from the collected copy of t
 readable by every account are reported as `secret-file-world-readable`; the listing has no
 content, so a key named otherwise is not seen and a `.key` file that is not a private key
 is reported (the DNSSEC trust anchors are left out). Setuid files outside the system directories are reported from the
-listing.
+listing; a file in a container image layer (`.../overlay2/<id>/diff/usr/bin/su`) is judged by
+its path inside the image.
+
+A file that grants access or runs at boot and was changed recently is
+`persistence-file-recently-changed`: `authorized_keys`, units and drop-ins under
+`/etc/systemd/system`, cron tables, `/etc/ld.so.preload`, `rc.local`, the sudo rules and
+`/etc/profile.d` scripts, by the inode change time in the file listing. With a period,
+"recently" is inside the period; without one it is within 30 days of the newest input of the
+host, which is about when the collection was made. It is `medium` (`high` for root's
+`authorized_keys` and `ld.so.preload`), with low confidence: the listing says that the file
+changed, not what changed in it. A modification time more than a day older than the change
+time is pointed out, as a file copied with its times or with its times set by hand has.
 
 **`aggregate`** counts web and proxy requests per client: a client whose requests were almost
 all answered 5xx (with the status distribution, `<NOSRV>` count, termination states, first

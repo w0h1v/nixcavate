@@ -1877,6 +1877,8 @@ pub(crate) fn segments(command: &str) -> Vec<Segment> {
     for (i, &c) in chars.iter().enumerate() {
         let redirect = c == '&' && (i > 0 && chars[i - 1] == '>' || chars.get(i + 1) == Some(&'>'));
         match c {
+            // `\|` and `\(` are the character itself: part of a pattern, not of the shell's grammar.
+            ';' | '|' | '&' | '(' | ')' if i > 0 && chars[i - 1] == '\\' => current.push(c),
             '|' if chars.get(i + 1) != Some(&'|') && (i == 0 || chars[i - 1] != '|') => {
                 flush(&mut current, piped, &mut out);
                 piped = true;
@@ -2044,7 +2046,30 @@ fn reverse_shell(segments: &[Segment], flat: &str) -> bool {
     });
     let fifo = segments.iter().any(|s| s.name() == "mkfifo") && segments.iter().any(is_netcat);
     let socat = segments.iter().any(|s| s.name() == "socat") && flat.to_ascii_lowercase().contains("exec:");
-    netcat_exec || fifo || socat || flat.contains("/dev/tcp/") || flat.contains("/dev/udp/")
+    let device = (flat.contains("/dev/tcp/") || flat.contains("/dev/udp/")) && !port_probe(flat);
+    netcat_exec || fifo || socat || device
+}
+
+/// True when a command line only tests whether a port answers: something is written to
+/// `/dev/tcp/<host>/<port>` and nothing is read back or given a shell (`echo > /dev/tcp/h/443
+/// && echo open`). A shell over the same device reads from it or joins it to its input.
+pub(crate) fn port_probe(flat: &str) -> bool {
+    let mut found = false;
+    for device in ["/dev/tcp/", "/dev/udp/"] {
+        for (at, _) in flat.match_indices(device) {
+            found = true;
+            // What stands before the device, spaces aside: a plain `>` and nothing else.
+            let before = flat[..at].trim_end();
+            let Some(rest) = before.strip_suffix('>') else { return false };
+            if rest.ends_with(['>', '<', '&']) || rest.ends_with(|c: char| c.is_ascii_digit()) {
+                return false;
+            }
+        }
+    }
+    // Anything that joins the connection to a shell's input or runs what comes back.
+    const SHELL_SIGNS: [&str; 9] = ["0>&1", "<&", ">&", "<>", "exec ", " -i", "| sh", "| bash", "while read"];
+    let quiet = flat.replace("2>&1", "").replace(">&2", "");
+    found && !SHELL_SIGNS.iter().any(|sign| quiet.contains(sign))
 }
 
 fn osascript_inline(segments: &[Segment]) -> bool {

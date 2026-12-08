@@ -47,6 +47,25 @@ First version.
   `command-runs-from-temp`) is one finding per program and host, with the number of runs and
   their time range, instead of one per run; under a development tool's own hidden directory
   (`.vscode-server`, `.nvm`, `.cargo/bin`, ...) it is `low`.
+- `analyze`: a command is one finding per check and host however many records hold it (the
+  same `sudo` run in its own log, the auth log and the journal; a job run every hour), with
+  the count per artifact and the time range in `reasoning`; a rule that matches a process
+  listing is one finding per command line. Before, each record was a finding.
+- `analyze`, changed ratings: `find` that deletes only log files at least an hour old is the new
+  `command-log-retention` (`low`) instead of `command-log-destruction` (`critical`); writing to
+  `/dev/tcp` without reading back is the new `command-port-probe` (`medium`) instead of
+  `command-reverse-shell` (`critical`); `rm -rf *` is no longer `command-system-destruction`;
+  `command-network-scan` is `high` (was `medium`); a running process whose program is in
+  `/dev/shm` is the new rule `process-runs-from-shared-memory` (`critical`) and no longer
+  matches `process-listing-deleted-or-memory-executable`; the Qualys scanner's commands are one
+  `low` `command-runs-hidden-path` finding; a setuid file in a container image layer is judged
+  by its path inside the image.
+- `analyze`, new findings: `persistence-file-recently-changed` (an `authorized_keys` file, a
+  unit under `/etc/systemd/system`, a cron table, `ld.so.preload`, `rc.local`, the sudo rules
+  or a `profile.d` script whose change time is inside the period or, without one, within 30
+  days of the collection), `command-key-search` and `command-history-harvest`.
+- `cloud-remote-exec`: a script the agent was given, which holds no time, is in the timeline
+  (`cloud_command`) at the time its file was written, and its findings carry that time.
 - A tar archive that ends early or is damaged part-way is read up to the damage, with a warning
   that says how many entries were read; before, it was refused. An archive damaged from its
   first member is still refused. `manifest.json` hosts gain `source_warnings`, and each is an
