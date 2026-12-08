@@ -367,6 +367,12 @@ fn yara_rules_scan_the_triaged_files() {
     )
     .unwrap();
     fs::write(scratch.path("yara/broken.yar"), "rule broken { condition: no_such_identifier }\n").unwrap();
+    // A file of which one rule compiles and one does not: the first is used.
+    fs::write(
+        scratch.path("yara/mixed.yar"),
+        "rule never { condition: false }\nrule needs_a_module_that_is_not_there { condition: no_such_module.x == 1 }\n",
+    )
+    .unwrap();
     let out = scratch.path("out");
     let run = nixcavate(&[
         "analyze",
@@ -394,9 +400,17 @@ fn yara_rules_scan_the_triaged_files() {
     let yara = &coverage["detection"]["detectors"]["yara"];
     assert_eq!(
         (yara["status"].as_str(), yara["rules"].as_u64(), yara["findings"].as_u64()),
-        (Some("matched"), Some(1), Some(1))
+        (Some("matched"), Some(2), Some(1))
     );
-    assert_eq!(yara["rule_files"].as_array().unwrap().len(), 1);
+    let loaded = yara["rule_files"].as_array().unwrap();
+    assert_eq!(loaded.len(), 2);
+    let mixed = loaded.iter().find(|f| f["file"].as_str().unwrap().ends_with("mixed.yar")).expect("the mixed file");
+    assert_eq!(
+        (mixed["partial"].as_bool(), mixed["rules_declared"].as_u64(), mixed["errors"].as_u64()),
+        (Some(true), Some(2), Some(1))
+    );
+    assert!(mixed["first_error"].as_str().unwrap().contains("no_such_module"), "{mixed}");
+    assert_eq!(yara["partial"], true);
     assert_eq!(yara["rule_files_rejected"].as_array().unwrap().len(), 1);
     assert!(yara["files_scanned"].as_u64().unwrap() >= 4);
 

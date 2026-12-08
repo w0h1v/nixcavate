@@ -58,8 +58,25 @@ regex = "1.11"
 # One pass over a record or a file for every indicator of an IOC list at once.
 aho-corasick = "1.1"
 # Optional (`--features yara`): scans triaged files with YARA rules. Off by default: it is a
-# large dependency that most runs do not need.
-yara-x = { version = "1.25", default-features = false }
+# large dependency that most runs do not need. The modules are the ones public rule sets
+# import; `crx`, `dex`, `vt` and `zip` are left out (browser extensions, Android, VirusTotal
+# metadata), and a rule that imports one of them is not loaded.
+yara-x = { version = "1.25", default-features = false, features = [
+    "console-module",
+    "cuckoo-module",
+    "dotnet-module",
+    "elf-module",
+    "hash-module",
+    "lnk-module",
+    "macho-module",
+    "math-module",
+    "pe-module",
+    "string-module",
+    "time-module",
+    "constant-folding",
+    "exact-atoms",
+    "fast-regexp",
+] }
 # Snapshot tests (dev only).
 insta = "1.49"
 
