@@ -101,6 +101,8 @@ const MAPPINGS: &[Mapping] = &[
     map("@timestamp", ANY, "time"),
     map("@timestamp", &["pacct"], "started"),
     map("@timestamp", &["bodyfile", "suspicious-files"], "modified"),
+    // A script the cloud agent was handed has no time in it: when its file was written.
+    map("@timestamp", &["cloud-remote-exec"], "modified"),
     map("host.name", ANY, "host"),
     map("nixcavate.artifact", ANY, "artifact"),
     map("nixcavate.source_path", ANY, "source_path"),

@@ -274,7 +274,9 @@ struct Exec {
 impl Record for Exec {
     fn events(&self) -> impl Iterator<Item = Event<'_>> {
         let what = format!("{} {} {} {}", self.cloud, self.plugin, self.document_name, self.command);
-        self.time.map(|t| Event::new(t, "cloud_command", what.trim().to_string())).into_iter()
+        // The script file holds no time: the agent wrote it when the command was delivered.
+        let time = self.time.or(self.modified.filter(|_| self.kind == "script"));
+        time.map(|t| Event::new(t, "cloud_command", what.trim().to_string())).into_iter()
     }
 }
 

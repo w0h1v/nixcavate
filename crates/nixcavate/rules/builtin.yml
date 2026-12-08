@@ -114,5 +114,17 @@ rules:
     tactic: Defense Evasion
     category: download-execute
     match:
-      command|contains: ['(deleted)', 'memfd:', '/dev/shm/', '/proc/self/fd/']
+      command|contains: ['(deleted)', 'memfd:', '/proc/self/fd/']
     validation: Recover the program from /proc/<pid>/exe if the host is still running; find the process's sockets and open files
+
+  - id: process-runs-from-shared-memory
+    title: Running process whose program is in /dev/shm
+    artifact: live-processes
+    severity: critical
+    confidence: medium
+    attack: T1620
+    tactic: Defense Evasion
+    category: download-execute
+    match:
+      command|startswith: '/dev/shm/'
+    validation: /dev/shm is memory, not disk, so the program is gone at the next boot and no package puts one there. Recover it from /proc/<pid>/exe if the host is still running; find its parent, its sockets and what started it
