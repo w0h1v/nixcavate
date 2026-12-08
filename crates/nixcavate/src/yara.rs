@@ -66,6 +66,18 @@ mod enabled {
         Ok(())
     }
 
+    /// How many rules a source declares, by its `rule name` lines: enough to tell a file of
+    /// which nothing compiled from one that lost a few rules.
+    fn declared_rules(source: &str) -> usize {
+        source
+            .lines()
+            .filter(|line| {
+                let mut words = line.split_whitespace().skip_while(|w| matches!(*w, "private" | "global"));
+                words.next() == Some("rule") && words.next().is_some()
+            })
+            .count()
+    }
+
     pub struct Prepared {
         /// `None` when no rules were given.
         rules: Option<yara_x::Rules>,
@@ -90,16 +102,30 @@ mod enabled {
             let hash: String = Sha256::digest(&source).iter().map(|b| format!("{b:02x}")).collect();
             let name = file.display().to_string();
             let text = String::from_utf8_lossy(&source);
-            match compiler.add_source(yara_x::SourceCode::from(text.as_ref()).with_origin(name.as_str())) {
-                Ok(_) => packs.push(json!({"file": name, "sha256": hash})),
-                Err(error) => rejected.push(json!({"file": name, "sha256": hash, "reason": error.to_string()})),
+            // YARA-X keeps the rules of a file that compile and drops the ones that do not: a
+            // file with errors is loaded in part unless it declares no rule that compiled.
+            let before = compiler.errors().len();
+            let first = compiler
+                .add_source(yara_x::SourceCode::from(text.as_ref()).with_origin(name.as_str()))
+                .err()
+                .map(|error| error.to_string());
+            let errors = compiler.errors().len() - before;
+            match first {
+                None => packs.push(json!({"file": name, "sha256": hash})),
+                Some(reason) if declared_rules(&text) > errors => packs.push(json!({
+                    "file": name, "sha256": hash, "partial": true,
+                    "rules_declared": declared_rules(&text), "errors": errors, "first_error": reason,
+                })),
+                Some(reason) => rejected.push(json!({"file": name, "sha256": hash, "reason": reason})),
             }
         }
-        if strict && !rejected.is_empty() {
+        let mut faulty = rejected.clone();
+        faulty.extend(packs.iter().filter(|pack| pack["partial"] == true).cloned());
+        if strict && !faulty.is_empty() {
             return Err(format!(
-                "--strict-rules: {} YARA rule files did not compile: {}",
-                rejected.len(),
-                Value::Array(rejected)
+                "--strict-rules: {} YARA rule files did not compile, or not all of their rules: {}",
+                faulty.len(),
+                Value::Array(faulty)
             ));
         }
         Ok(Prepared { rules: Some(compiler.build()), packs, rejected })
@@ -175,7 +201,7 @@ mod enabled {
         }
         json!({
             "status": if matches > 0 { "matched" } else { "searched_no_match" },
-            "partial": !prepared.rejected.is_empty(),
+            "partial": !prepared.rejected.is_empty() || prepared.packs.iter().any(|pack| pack["partial"] == true),
             "engine": "yara-x",
             "rule_files": prepared.packs,
             "rule_files_rejected": prepared.rejected,

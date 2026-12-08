@@ -66,6 +66,12 @@ First version.
   days of the collection), `command-key-search` and `command-history-harvest`.
 - `cloud-remote-exec`: a script the agent was given, which holds no time, is in the timeline
   (`cloud_command`) at the time its file was written, and its findings carry that time.
+- YARA (`--features yara`): the build has the `console`, `cuckoo`, `dotnet`, `elf`, `hash`,
+  `lnk`, `macho`, `math`, `pe`, `string` and `time` modules, so rules that import them load;
+  before, it had none. A rule file of which only some rules compile is listed in `rule_files`
+  with `partial`, `rules_declared`, `errors` and `first_error`; before, it was listed in
+  `rule_files_rejected` although its other rules were used. `--strict-rules` stops on such a
+  file too.
 - A tar archive that ends early or is damaged part-way is read up to the damage, with a warning
   that says how many entries were read; before, it was refused. An archive damaged from its
   first member is still refused. `manifest.json` hosts gain `source_warnings`, and each is an

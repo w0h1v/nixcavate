@@ -296,9 +296,15 @@ any rejected rule stop the run instead.
 
 A build with `--features yara` scans the triaged files with YARA-X rules
 (`--yara-rules PATH`, `.yar` and `.yara` files). Rules are compiled once, before any evidence
-is read, so `--strict-rules` stops at once on a rule file that does not compile. Without it
-the file is recorded with the compiler's message and the others are used (`partial: true`);
-when no rule compiles the detector is `not_searched`, not `searched_no_match`. A file is scanned
+is read, so `--strict-rules` stops at once on a rule file that does not compile, or of which
+some rule does not. Without it the rules that compile are used and `partial` is `true`: a
+file of which nothing compiled is in `rule_files_rejected` with the compiler's message, and
+a file that lost some of its rules stays in `rule_files` with `partial`, `rules_declared`,
+`errors` and `first_error`. A large public bundle is usually of the second kind: one file
+with a few rules that import a module the build does not have. The build has the `console`,
+`cuckoo`, `dotnet`, `elf`, `hash`, `lnk`, `macho`, `math`, `pe`, `string` and `time` modules,
+and not `crx`, `dex`, `vt` or `zip`. When no rule compiles the detector is `not_searched`, not
+`searched_no_match`. A file is scanned
 for at most 20 seconds; a match is reported by rule name, namespace, tags and the rule's
 `description` and `severity` metadata. Matched bytes are not copied into the finding.
 `coverage.json` records each rule file with its SHA-256, the number of rules, and the files
